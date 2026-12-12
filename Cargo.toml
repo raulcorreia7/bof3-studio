@@ -1,4 +1,4 @@
-# The standalone GPUI editor uses the shared Tools libraries at its extraction revision.
+# The standalone GPUI editor uses the shared Tools libraries at an exact revision.
 [workspace]
 resolver = "3"
 members = ["gui/bof3-studio"]
@@ -17,13 +17,12 @@ repository = "https://github.com/raulcorreia7/bof3-studio"
 publish = false
 
 [workspace.dependencies]
-# Use the Studio dependency names with the package names at the pinned Tools revision.
-bof3-catalog = { package = "rebof3-catalog", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
-bof3-formats = { package = "rebof3-formats", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
-bof3-assets = { package = "rebof3-assets", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
-bof3-observe = { package = "rebof3-observe", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
-bof3-emi = { package = "rebof3-emi", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
-psx-render = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
+bof3-catalog = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.1.0" }
+bof3-formats = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0" }
+bof3-assets = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0" }
+bof3-observe = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.1.0" }
+bof3-emi = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0", default-features = false }
+psx-render = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0", default-features = false }
 bof3player = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
 psx-formats = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
 serde_json = "1.0.157"
@@ -50,13 +49,13 @@ codegen-units = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-[profile.dev.package.rebof3-assets]
+[profile.dev.package.bof3-assets]
 opt-level = 2
 
-[profile.dev.package.rebof3-formats]
+[profile.dev.package.bof3-formats]
 opt-level = 2
 
-[profile.dev.package.rebof3-emi]
+[profile.dev.package.bof3-emi]
 opt-level = 2
 
 [profile.dev.package.psx-render]
@@ -78,5 +77,5 @@ opt-level = 2
 [profile.dev.package.psx-machine]
 opt-level = 3
 
-[profile.dev.package.rebof3-observe]
+[profile.dev.package.bof3-observe]
 opt-level = 2

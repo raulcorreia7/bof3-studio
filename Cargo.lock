@@ -731,20 +731,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "bof3-assets"
+version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8d948f5291477c5dd3bd4280ecb9deeb576d58a3#8d948f5291477c5dd3bd4280ecb9deeb576d58a3"
+dependencies = [
+ "bof3-emi",
+ "bof3-formats",
+ "bof3player",
+ "psx-cd",
+ "psx-formats",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bof3-catalog"
+version = "0.1.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8d948f5291477c5dd3bd4280ecb9deeb576d58a3#8d948f5291477c5dd3bd4280ecb9deeb576d58a3"
+dependencies = [
+ "bof3-emi",
+ "bof3-formats",
+]
+
+[[package]]
+name = "bof3-emi"
+version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8d948f5291477c5dd3bd4280ecb9deeb576d58a3#8d948f5291477c5dd3bd4280ecb9deeb576d58a3"
+dependencies = [
+ "emi",
+ "psx-cd",
+ "psx-formats",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bof3-formats"
+version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8d948f5291477c5dd3bd4280ecb9deeb576d58a3#8d948f5291477c5dd3bd4280ecb9deeb576d58a3"
+dependencies = [
+ "bof3-emi",
+ "psx-audio",
+ "psx-formats",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bof3-observe"
+version = "0.1.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8d948f5291477c5dd3bd4280ecb9deeb576d58a3#8d948f5291477c5dd3bd4280ecb9deeb576d58a3"
+dependencies = [
+ "bof3-emi",
+ "bof3-formats",
+ "psx-cd",
+ "psx-formats",
+ "psx-machine",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "bof3-studio"
 version = "0.1.0"
 dependencies = [
+ "bof3-assets",
+ "bof3-catalog",
+ "bof3-emi",
+ "bof3-formats",
+ "bof3-observe",
  "bof3player",
  "cpal",
  "gpui",
  "image",
  "psx-formats",
  "psx-render",
- "rebof3-assets",
- "rebof3-catalog",
- "rebof3-emi",
- "rebof3-formats",
- "rebof3-observe",
  "rubato",
  "serde_json",
 ]
@@ -4482,7 +4545,7 @@ dependencies = [
 [[package]]
 name = "psx-render"
 version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8d948f5291477c5dd3bd4280ecb9deeb576d58a3#8d948f5291477c5dd3bd4280ecb9deeb576d58a3"
 dependencies = [
  "glow 0.18.0",
  "khronos-egl",
@@ -4802,69 +4865,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
 dependencies = [
  "rustfft",
-]
-
-[[package]]
-name = "rebof3-assets"
-version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
-dependencies = [
- "bof3player",
- "psx-cd",
- "psx-formats",
- "rebof3-emi",
- "rebof3-formats",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rebof3-catalog"
-version = "0.1.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
-dependencies = [
- "rebof3-emi",
- "rebof3-formats",
-]
-
-[[package]]
-name = "rebof3-emi"
-version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
-dependencies = [
- "emi",
- "psx-cd",
- "psx-formats",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rebof3-formats"
-version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
-dependencies = [
- "psx-audio",
- "psx-formats",
- "rebof3-emi",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rebof3-observe"
-version = "0.1.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
-dependencies = [
- "psx-cd",
- "psx-formats",
- "psx-machine",
- "rebof3-emi",
- "rebof3-formats",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
