@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 
-APPS = {"rebof3", "rebof3-editor"}
+APPS = {"bof3", "bof3-editor", "bof3-studio", "rebof3", "rebof3-editor"}
 UI = {"gpui", "ratatui", "cpal"}
 
 metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]))

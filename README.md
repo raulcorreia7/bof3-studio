@@ -1,10 +1,10 @@
 # BOF3 Studio
 
-Studio builds `bof3-edit`, the GPUI editor extracted from BOF3 Tools at `8bdcf1a`. The editor and its history keep the `gui/rebof3-editor` path. Its shared crates use that exact Tools revision, and the Player dependencies keep the original Tools pin. [Tools source](https://github.com/raulcorreia7/bof3-tools/tree/8bdcf1ad72ca36719d61d9af21cce2a9d10534b8) · [License](LICENSE) · [Notice](NOTICE)
+Studio builds `bof3-edit`, the GPUI editor extracted from BOF3 Tools at `8bdcf1a`. The `bof3-studio` crate lives in `gui/bof3-studio`, with its earlier history under `gui/rebof3-editor`. Launch it with the same `bof3-edit` command and existing project directory. The shared crates pin Tools at `8d948f5`, and the Player dependencies keep the extraction pin. [Tools source](https://github.com/raulcorreia7/bof3-tools/tree/8d948f5291477c5dd3bd4280ecb9deeb576d58a3) · [License](LICENSE) · [Notice](NOTICE)
 
 ## Build and run
 
-Use the Rust toolchain in `rust-toolchain.toml`. On Linux, GPUI needs a display and a Vulkan driver. [Tools desktop requirements](https://github.com/raulcorreia7/bof3-tools/blob/8bdcf1ad72ca36719d61d9af21cce2a9d10534b8/README.md#requirements)
+Use the Rust toolchain in `rust-toolchain.toml`. On Linux, GPUI needs a display and a Vulkan driver. [Tools desktop requirements](https://github.com/raulcorreia7/bof3-tools/blob/8d948f5291477c5dd3bd4280ecb9deeb576d58a3/README.md#requirements)
 
 ```sh
 cargo build --locked --bin bof3-edit
