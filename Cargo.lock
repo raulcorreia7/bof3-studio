@@ -731,6 +731,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bof3-studio"
+version = "0.1.0"
+dependencies = [
+ "bof3player",
+ "cpal",
+ "gpui",
+ "image",
+ "psx-formats",
+ "psx-render",
+ "rebof3-assets",
+ "rebof3-catalog",
+ "rebof3-emi",
+ "rebof3-formats",
+ "rebof3-observe",
+ "rubato",
+ "serde_json",
+]
+
+[[package]]
 name = "bof3player"
 version = "0.1.3"
 source = "git+https://github.com/raulcorreia7/bof3-player.git?rev=1f5ea0813551d552b3aca89a2b1f64bcb5099b3b#1f5ea0813551d552b3aca89a2b1f64bcb5099b3b"
@@ -4806,25 +4825,6 @@ source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca367
 dependencies = [
  "rebof3-emi",
  "rebof3-formats",
-]
-
-[[package]]
-name = "rebof3-editor"
-version = "0.1.0"
-dependencies = [
- "bof3player",
- "cpal",
- "gpui",
- "image",
- "psx-formats",
- "psx-render",
- "rebof3-assets",
- "rebof3-catalog",
- "rebof3-emi",
- "rebof3-formats",
- "rebof3-observe",
- "rubato",
- "serde_json",
 ]
 
 [[package]]

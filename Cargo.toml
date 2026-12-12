@@ -1,7 +1,7 @@
 # The standalone GPUI editor uses the shared Tools libraries at its extraction revision.
 [workspace]
 resolver = "3"
-members = ["gui/rebof3-editor"]
+members = ["gui/bof3-studio"]
 
 # gpui needs two patched crates. Their sources live once, in the bof3-player repository at the
 # pinned revision; the Tools workspace documents the patches in docs/adr/0001-one-workspace-and-gpui.md.
@@ -17,11 +17,12 @@ repository = "https://github.com/raulcorreia7/bof3-studio"
 publish = false
 
 [workspace.dependencies]
-rebof3-catalog = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
-rebof3-formats = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
-rebof3-assets = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
-rebof3-observe = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
-rebof3-emi = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
+# Use the Studio dependency names with the package names at the pinned Tools revision.
+bof3-catalog = { package = "rebof3-catalog", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
+bof3-formats = { package = "rebof3-formats", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
+bof3-assets = { package = "rebof3-assets", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
+bof3-observe = { package = "rebof3-observe", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
+bof3-emi = { package = "rebof3-emi", git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
 psx-render = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
 bof3player = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
 psx-formats = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }

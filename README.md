@@ -1,6 +1,6 @@
 # BOF3 Studio
 
-Studio builds `bof3-edit`, the GPUI editor extracted from BOF3 Tools at `8bdcf1a`. The editor and its history keep the `gui/rebof3-editor` path. Its shared crates use that exact Tools revision, and the Player dependencies keep the original Tools pin. [Tools source](https://github.com/raulcorreia7/bof3-tools/tree/8bdcf1ad72ca36719d61d9af21cce2a9d10534b8) · [License](LICENSE) · [Notice](NOTICE)
+Studio builds `bof3-edit`, the GPUI editor extracted from BOF3 Tools at `8bdcf1a`. The `bof3-studio` crate lives in `gui/bof3-studio`, with its earlier history under `gui/rebof3-editor`. Launch it with the same `bof3-edit` command and existing project directory. Its shared crates use that exact Tools revision, and the Player dependencies keep the original Tools extraction pin. [Tools source](https://github.com/raulcorreia7/bof3-tools/tree/8bdcf1ad72ca36719d61d9af21cce2a9d10534b8) · [License](LICENSE) · [Notice](NOTICE)
 
 ## Build and run
 
