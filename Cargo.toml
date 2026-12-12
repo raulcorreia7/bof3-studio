@@ -1,25 +1,10 @@
-# The Rust tools for Breath of Fire III: shared libraries and a thin command line.
-#
-#   crates/  shared libraries
-#   cli/     command lines: argument parsing and printing only
-#   gui/     the asset editor
-#
-# Every first-party crate is MIT (LICENSE). `cargo deny check` keeps dependencies permissive.
+# The standalone GPUI editor uses the shared Tools libraries at its extraction revision.
 [workspace]
 resolver = "3"
-members = [
-    "crates/rebof3-catalog",
-    "crates/rebof3-emi",
-    "crates/rebof3-formats",
-    "crates/rebof3-assets",
-    "crates/rebof3-observe",
-    "crates/psx-render",
-    "cli/rebof3",
-    "gui/rebof3-editor",
-]
+members = ["gui/rebof3-editor"]
 
 # gpui needs two patched crates. Their sources live once, in the bof3-player repository at the
-# pinned revision; docs/adr/0001-one-workspace-and-gpui.md lists why and when each patch goes.
+# pinned revision; the Tools workspace documents the patches in docs/adr/0001-one-workspace-and-gpui.md.
 [patch.crates-io]
 stacksafe-macro = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b" }
 taffy = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b" }
@@ -28,32 +13,20 @@ taffy = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/raulcorreia7/bof3-tools"
-keywords = ["breath-of-fire", "playstation", "psx", "disc", "modding"]
-categories = ["command-line-utilities", "game-development", "parser-implementations"]
+repository = "https://github.com/raulcorreia7/bof3-studio"
 publish = false
 
 [workspace.dependencies]
-rebof3-catalog = { path = "crates/rebof3-catalog", version = "0.1.0" }
-rebof3-formats = { path = "crates/rebof3-formats", version = "0.2.0" }
-rebof3-assets = { path = "crates/rebof3-assets", version = "0.2.0" }
-rebof3-observe = { path = "crates/rebof3-observe", version = "0.1.0" }
-rebof3-emi = { path = "crates/rebof3-emi", version = "0.2.0", default-features = false }
-psx-render = { path = "crates/psx-render", version = "0.2.0", default-features = false }
-emi = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
+rebof3-catalog = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
+rebof3-formats = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
+rebof3-assets = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0" }
+rebof3-observe = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.1.0" }
+rebof3-emi = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
+psx-render = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8bdcf1ad72ca36719d61d9af21cce2a9d10534b8", version = "0.2.0", default-features = false }
 bof3player = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
-psx-audio = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
-psx-cd = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3" }
 psx-formats = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
-psx-machine = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3" }
-clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "error-context", "help", "usage"] }
-serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-sha2 = "0.11.3"
-toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 gpui = "=0.2.2"
-glow = "0.18.0"
-khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 image = { version = "0.25.10", default-features = false }
 cpal = "0.18.2"
 # Pinned: its majors come quickly and change the API.
@@ -71,9 +44,8 @@ lto = true
 codegen-units = 1
 
 # The slow tests decode and hash the whole disc. Unoptimized code runs them about ten times
-# slower, so dependencies and the library crates on the decode path build with optimizations
-# (`"*"` covers only non-workspace crates, so the workspace crates are named). Debug assertions
-# and overflow checks stay on, and the command lines keep fast debug builds.
+# slower, so dependencies on the decode path build with optimizations. Debug assertions and overflow checks
+# stay on, and editor code keeps fast debug builds.
 [profile.dev.package."*"]
 opt-level = 2
 

@@ -92,26 +92,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "anstyle"
-version = "1.0.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
-name = "aotuv_lancer_vorbis_sys"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bc4fd1a61860d2f1198b60bedd30910eaffa978f1ee6214dfb24ac70d589225"
-dependencies = [
- "cc",
- "ogg_next_sys",
-]
 
 [[package]]
 name = "ar_archive_writer"
@@ -952,44 +936,6 @@ dependencies = [
  "libc",
  "libloading",
 ]
-
-[[package]]
-name = "clap"
-version = "4.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
-dependencies = [
- "clap_builder",
- "clap_derive",
-]
-
-[[package]]
-name = "clap_builder"
-version = "4.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
-dependencies = [
- "anstyle",
- "clap_lex",
-]
-
-[[package]]
-name = "clap_derive"
-version = "4.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
-dependencies = [
- "heck 0.5.0",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "clap_lex"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cocoa"
@@ -4099,15 +4045,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ogg_next_sys"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2d7a48e247c2bb07e633aefb65a38648ea58c7eedd4e4408a5861721ab049b"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4488,7 +4425,6 @@ dependencies = [
  "flacenc",
  "psx-cd",
  "psx-formats",
- "vorbis_rs",
 ]
 
 [[package]]
@@ -4527,6 +4463,7 @@ dependencies = [
 [[package]]
 name = "psx-render"
 version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
 dependencies = [
  "glow 0.18.0",
  "khronos-egl",
@@ -4849,25 +4786,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "rebof3"
-version = "1.0.0"
-dependencies = [
- "bof3player",
- "clap",
- "psx-cd",
- "psx-formats",
- "rebof3-assets",
- "rebof3-emi",
- "rebof3-formats",
- "rebof3-observe",
- "serde",
- "serde_json",
- "sha2 0.11.3",
-]
-
-[[package]]
 name = "rebof3-assets"
 version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
 dependencies = [
  "bof3player",
  "psx-cd",
@@ -4881,6 +4802,7 @@ dependencies = [
 [[package]]
 name = "rebof3-catalog"
 version = "0.1.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
 dependencies = [
  "rebof3-emi",
  "rebof3-formats",
@@ -4908,11 +4830,11 @@ dependencies = [
 [[package]]
 name = "rebof3-emi"
 version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
 dependencies = [
  "emi",
  "psx-cd",
  "psx-formats",
- "rebof3-emi",
  "serde",
  "serde_json",
 ]
@@ -4920,6 +4842,7 @@ dependencies = [
 [[package]]
 name = "rebof3-formats"
 version = "0.2.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
 dependencies = [
  "psx-audio",
  "psx-formats",
@@ -4931,6 +4854,7 @@ dependencies = [
 [[package]]
 name = "rebof3-observe"
 version = "0.1.0"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8bdcf1ad72ca36719d61d9af21cce2a9d10534b8#8bdcf1ad72ca36719d61d9af21cce2a9d10534b8"
 dependencies = [
  "psx-cd",
  "psx-formats",
@@ -6680,20 +6604,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "vorbis_rs"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49c5da94d280f7a27e8c937e9b73df2da3e23a2583f48471fd8fb4c72f9c1933"
-dependencies = [
- "aotuv_lancer_vorbis_sys",
- "errno",
- "getrandom 0.4.3",
- "ogg_next_sys",
- "thiserror 2.0.21",
- "tinyvec",
 ]
 
 [[package]]
