@@ -212,3 +212,59 @@ pub fn cell_changed(editor: &mut Editor, row: usize, at: usize, text: &str) -> O
     editor.set_payload(payload);
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use bof3_formats::game_tables::{LEVEL_GROWTH, PAYLOAD_START, SHOPS};
+    use bof3_studio::fixture::{Disc, Entry};
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::project::{ArchivePath, Loaded};
+
+    #[gpui::test]
+    fn shop_stock_round_trip(cx: &mut TestAppContext) {
+        let start = SHOPS.archive_offset - PAYLOAD_START;
+        let mut base = vec![0; LEVEL_GROWTH.archive_offset - PAYLOAD_START + LEVEL_GROWTH.count * LEVEL_GROWTH.record];
+        base[start] = 2;
+        base[start + SHOPS.record - 1] = 0xff; // Unused stock must survive.
+        let game = [Entry { file_type: 0, ram_ptr: bof3_formats::field::GAME_CODE, bytes: &base }];
+        let disc = Disc::with_archives("shop-stock", &[(schema::GAME, &game)]);
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(Some(disc.disc()), Some(disc.project()), cx));
+        editor.update(cx, |editor, _| {
+            editor.go_to_game_tables();
+            editor.views.tables.sheet = sheets(&editor.current().unwrap()).iter().position(|table| table.name == SHOPS.name).unwrap();
+            editor.begin_step();
+            assert_eq!(cell_changed(editor, 0, 2, "3"), None);
+            assert_eq!(cell_changed(editor, 0, 4, "4"), None);
+            editor.end_step();
+            editor.undo();
+            assert_eq!(editor.current().unwrap().payload(), base);
+            editor.redo();
+            let mut expected = base.clone();
+            expected[start + 2] = 3;
+            expected[start + 4] = 4;
+            assert_eq!(editor.current().unwrap().payload(), expected);
+            editor.save();
+            assert!(!editor.has_unsaved_edits());
+
+            for (column, bad) in [(0, "12"), (2, "255"), (1, "255")] {
+                assert_eq!(cell_changed(editor, 0, column, bad), None);
+                let project = editor.project.as_mut().unwrap();
+                let error = project.save().unwrap_err();
+                assert!(error.contains("shops row 0"));
+                assert_eq!(project.export().unwrap_err(), error);
+                assert!(!disc.project().join("disc").exists());
+                editor.undo();
+            }
+
+            editor.open();
+            editor.go_to_game_tables();
+            assert_eq!(editor.current().unwrap().payload(), expected);
+            let files = editor.project.as_mut().unwrap().export().unwrap();
+            let packed = std::fs::read(&files[0]).unwrap();
+            let rebuilt = Loaded::parse(ArchivePath(schema::GAME.into()), packed).unwrap();
+            assert_eq!(rebuilt.original(0), expected);
+        });
+    }
+}

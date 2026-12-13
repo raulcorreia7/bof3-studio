@@ -109,8 +109,29 @@ impl Project {
         self.edits.restore(payloads, loads);
     }
 
+    fn validate(&self) -> Result<(), String> {
+        use bof3_formats::game_tables::{GameTables, SHOP_SLOTS};
+
+        let key = (ArchivePath(crate::schema::GAME.into()), 0);
+        let Some(payload) = self.payloads().get(&key) else { return Ok(()) };
+        let tables = GameTables::parse(payload).map_err(|error| format!("GAME.EMI entry 0: {error}"))?;
+        let limits = [tables.items.len(), tables.weapons.len(), tables.armor.len(), tables.accessories.len(), tables.vital_items.len()];
+        for (row, shop) in tables.shops.iter().enumerate() {
+            let Some(stock) = shop.slots.get(..usize::from(shop.count)) else {
+                return Err(format!("shops row {row}: {} items, legacy limit {SHOP_SLOTS}", shop.count));
+            };
+            for (slot, item) in stock.iter().enumerate() {
+                if limits.get(usize::from(item.item_type)).is_none_or(|&limit| usize::from(item.item_index) >= limit) {
+                    return Err(format!("shops row {row} slot {slot}: unknown item {}:{}", item.item_type, item.item_index));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes every edit to the project folder and removes the files of dropped edits.
     pub fn save(&mut self) -> Result<usize, String> {
+        self.validate()?;
         let (payloads, loads) = self.edits.dropped();
         for key in &payloads {
             let _ = fs::remove_file(self.edit_file(key));
@@ -131,6 +152,7 @@ impl Project {
     /// Rebuilds every edited archive into `disc/` in the project folder, and checks that each rebuilt
     /// archive reads back with the edited payloads and the disc's other payloads.
     pub fn export(&mut self) -> Result<Vec<PathBuf>, String> {
+        self.validate()?;
         let mut written = Vec::new();
         for plan in self.edits.plan() {
             let loaded = self.load(&plan.archive)?;
