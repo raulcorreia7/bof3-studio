@@ -6,8 +6,8 @@ members = ["gui/bof3-studio"]
 # gpui needs two patched crates. Their sources live once, in the bof3-player repository at the
 # pinned revision; the Tools workspace documents the patches in docs/adr/0001-one-workspace-and-gpui.md.
 [patch.crates-io]
-stacksafe-macro = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b" }
-taffy = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b" }
+stacksafe-macro = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "b3ede14c8b3db8be52046e146c9cf9358357360b" }
+taffy = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "b3ede14c8b3db8be52046e146c9cf9358357360b" }
 
 [workspace.package]
 edition = "2024"
@@ -17,14 +17,14 @@ repository = "https://github.com/raulcorreia7/bof3-studio"
 publish = false
 
 [workspace.dependencies]
-bof3-catalog = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.1.0" }
-bof3-formats = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0" }
-bof3-assets = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0" }
-bof3-observe = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.1.0" }
-bof3-emi = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0", default-features = false }
-psx-render = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "8d948f5291477c5dd3bd4280ecb9deeb576d58a3", version = "0.2.0", default-features = false }
-bof3player = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
-psx-formats = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "1f5ea0813551d552b3aca89a2b1f64bcb5099b3b", version = "0.1.3", default-features = false }
+bof3-catalog = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "84963f6fd157aa4ac6ee4c4d9cf6dafa5cd950c7", version = "0.1.0" }
+bof3-formats = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "84963f6fd157aa4ac6ee4c4d9cf6dafa5cd950c7", version = "0.2.0" }
+bof3-assets = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "84963f6fd157aa4ac6ee4c4d9cf6dafa5cd950c7", version = "0.2.0" }
+bof3-observe = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "84963f6fd157aa4ac6ee4c4d9cf6dafa5cd950c7", version = "0.1.0" }
+bof3-emi = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "84963f6fd157aa4ac6ee4c4d9cf6dafa5cd950c7", version = "0.2.0", default-features = false }
+psx-render = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "84963f6fd157aa4ac6ee4c4d9cf6dafa5cd950c7", version = "0.2.0", default-features = false }
+bof3player = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "b3ede14c8b3db8be52046e146c9cf9358357360b", version = "0.1.6", default-features = false }
+psx-formats = { git = "https://github.com/raulcorreia7/bof3-player.git", rev = "b3ede14c8b3db8be52046e146c9cf9358357360b", version = "0.1.6", default-features = false }
 serde_json = "1.0.157"
 gpui = "=0.2.2"
 image = { version = "0.25.10", default-features = false }
