@@ -6,6 +6,19 @@ SHELL := bash
 .DELETE_ON_ERROR:
 .DEFAULT_GOAL := help
 
+ifeq ($(origin RUSTFLAGS),undefined)
+FAST_LD := $(shell if command -v mold >/dev/null 2>&1; then echo mold; elif command -v lld >/dev/null 2>&1; then echo lld; fi)
+ifneq ($(FAST_LD),)
+export RUSTFLAGS := -C link-arg=-fuse-ld=$(FAST_LD)
+endif
+endif
+SCCACHE := $(shell command -v sccache 2>/dev/null || true)
+ifneq ($(SCCACHE),)
+export RUSTC_WRAPPER ?= $(SCCACHE)
+endif
+NEXTEST := $(shell command -v cargo-nextest 2>/dev/null || true)
+TEST_RUN := $(if $(NEXTEST),cargo nextest run,cargo test)
+
 .PHONY: help setup doctor build test format lint check check-retail clean distclean need-cargo need-deny
 
 help: ## List the targets (default).
@@ -31,7 +44,7 @@ build: need-cargo ## Build the release workspace.
 	cargo build --release --workspace --locked
 
 test: need-cargo ## Run the workspace tests; retail tests skip without the disc.
-	cargo test --workspace --locked
+	$(TEST_RUN) --workspace --locked
 
 format: need-cargo ## Format with cargo fmt; CHECK=1 only verifies.
 	cargo fmt --all $(if $(filter 1,$(CHECK)),--check)
@@ -49,7 +62,7 @@ check: ## The full gate: format check, lint and test.
 # The retail tests skip when their input is unset; here a skip is a failure.
 check-retail: need-cargo ## Run the tests with the retail disc required (BOF3_DISC_DIR, BOF3_DISC_IMAGE).
 	@test -n "$$BOF3_DISC_DIR" -a -n "$$BOF3_DISC_IMAGE" || { echo "make: set BOF3_DISC_DIR (extracted disc) and BOF3_DISC_IMAGE (cue sheet)" >&2; exit 1; }
-	BOF3_REQUIRE_RETAIL=1 cargo test --workspace --locked
+	BOF3_REQUIRE_RETAIL=1 $(TEST_RUN) --workspace --locked
 
 clean: ## Remove the release build.
 	cargo clean --release
