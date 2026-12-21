@@ -1,5 +1,8 @@
 # BOF3 Studio
 
+**BOF3 projects:** [Workspace](https://github.com/raulcorreia7/bof3) · [Decompilation](https://github.com/raulcorreia7/bof3-decomp) · [Classic](https://github.com/raulcorreia7/bof3-classic) · [Enhanced](https://github.com/raulcorreia7/bof3-enhanced) · [Downloads](https://github.com/raulcorreia7/bof3-downloads)
+[Tools](https://github.com/raulcorreia7/bof3-tools) · [Player](https://github.com/raulcorreia7/bof3-player) · [Studio](https://github.com/raulcorreia7/bof3-studio) · [Mod packs](https://github.com/raulcorreia7/bof3-modpacks) · [Mod releases](https://github.com/raulcorreia7/bof3-mods) · [OpenBOF](https://github.com/raulcorreia7/openbof3) · [Wiki](https://github.com/raulcorreia7/bof3-wiki) · [Status](https://github.com/raulcorreia7/bof3-status) · [Remaster toolkit](https://github.com/raulcorreia7/bof3/tree/main/remaster-assets)
+
 Studio builds `bof3-edit`, the desktop editor for *Breath of Fire III* game data, extracted from
 BOF3 Tools at `8bdcf1a`. It reads an extracted disc and writes your edits and rebuilt archives to a
 separate project folder. [Tools source](https://github.com/raulcorreia7/bof3-tools/tree/8d948f5291477c5dd3bd4280ecb9deeb576d58a3) · [License](LICENSE) · [Notice](NOTICE)
