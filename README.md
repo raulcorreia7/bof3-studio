@@ -40,6 +40,6 @@ Use the Rust toolchain in `rust-toolchain.toml`. On Linux, GPUI needs a display 
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+MITNC-1.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 [Contributor workflow and engineering rules](CONTRIBUTING.md) · [Agent guide](AGENTS.md)
