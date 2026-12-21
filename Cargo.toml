@@ -40,14 +40,17 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 strip = true
-lto = true
-codegen-units = 1
+lto = "thin"
+
+[profile.dev]
+debug = "line-tables-only"
 
 # The slow tests decode and hash the whole disc. Unoptimized code runs them about ten times
 # slower, so dependencies on the decode path build with optimizations. Debug assertions and overflow checks
 # stay on, and editor code keeps fast debug builds.
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.bof3-assets]
 opt-level = 2
