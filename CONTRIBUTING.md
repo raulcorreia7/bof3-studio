@@ -16,6 +16,13 @@ Studio builds `bof3-edit`, the desktop and headless editor for BOF3 archive data
 - Mods target Enhanced; pack sources live in `bof3-modpacks` and releases in `bof3-mods`.
 - Run `make check` before reporting done, and describe the behavior and checks in the change.
 
+## Release cadence
+
+Studio has no current versioned releases. When releases are added, accumulate user-visible changes
+and cut substantial releases when a meaningful batch is ready; avoid one-change minor or patch
+releases unless urgent (security, data loss, or a critical regression). Keep versions and
+changelogs coherent per repository.
+
 ## Engineering rules
 
 - Keep module boundaries explicit; no hidden cross-layer calls or shared mutable globals.
