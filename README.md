@@ -1,7 +1,7 @@
 # BOF3 Studio
 
-**BOF3 projects:** [Workspace](https://github.com/raulcorreia7/bof3) · [Decompilation](https://github.com/raulcorreia7/bof3-decomp) · [Classic](https://github.com/raulcorreia7/bof3-classic) · [Enhanced](https://github.com/raulcorreia7/bof3-enhanced) · [Downloads](https://github.com/raulcorreia7/bof3-downloads)
-[Tools](https://github.com/raulcorreia7/bof3-tools) · [Player](https://github.com/raulcorreia7/bof3-player) · [Studio](https://github.com/raulcorreia7/bof3-studio) · [Mod packs](https://github.com/raulcorreia7/bof3-modpacks) · [Mod releases](https://github.com/raulcorreia7/bof3-mods) · [OpenBOF](https://github.com/raulcorreia7/openbof3) · [Wiki](https://github.com/raulcorreia7/bof3-wiki) · [Status](https://github.com/raulcorreia7/bof3-status) · [Remaster toolkit](https://github.com/raulcorreia7/bof3/tree/main/remaster-assets)
+**BOF3 projects:** [Decompilation](https://github.com/raulcorreia7/bof3-decomp) · [Classic](https://github.com/raulcorreia7/bof3-classic) · [Enhanced](https://github.com/raulcorreia7/bof3-enhanced) · [Downloads](https://github.com/raulcorreia7/bof3-downloads)
+[Tools](https://github.com/raulcorreia7/bof3-tools) · [Player](https://github.com/raulcorreia7/bof3-player) · [Studio](https://github.com/raulcorreia7/bof3-studio) · [Mod packs](https://github.com/raulcorreia7/bof3-modpacks) · [Mod releases](https://github.com/raulcorreia7/bof3-mods) · [OpenBOF](https://github.com/raulcorreia7/openbof3) · [Wiki](https://github.com/raulcorreia7/bof3-wiki) · [Status](https://github.com/raulcorreia7/bof3-status)
 
 Studio builds `bof3-edit`, the desktop editor for *Breath of Fire III* game data, using the
 pinned BOF3 Tools revision. It reads an extracted disc and writes your edits and rebuilt archives
@@ -27,11 +27,11 @@ The `bof3-studio` crate lives in `gui/bof3-studio`, with its earlier history und
 With no retail inputs, data-dependent tests report skips. To require them, set `BOF3_DISC_DIR` to
 the extracted disc and `BOF3_DISC_IMAGE` to its CUE file, then run `make check-retail`.
 
-### Rollback
+### Alternative build
 
-Build `bof3-edit` in the original Tools checkout at `8bdcf1ad72ca36719d61d9af21cce2a9d10534b8` with
-`make build` and launch `bin/bof3-edit` there. Keep a copy of the project directory before
-switching binaries.
+[BOF3 Tools](https://github.com/raulcorreia7/bof3-tools) also builds `bof3-edit` from its own
+`gui/bof3-studio` copy (`make build` links it into `bin/`) and ships it in its release archives.
+Keep a copy of the project directory before switching binaries.
 
 ## Requirements
 
