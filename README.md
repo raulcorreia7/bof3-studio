@@ -38,6 +38,14 @@ Keep a copy of the project directory before switching binaries.
 Use the Rust toolchain in `rust-toolchain.toml`. On Linux, GPUI needs a display and a Vulkan driver.
 [Tools desktop requirements](https://github.com/raulcorreia7/bof3-tools#requirements)
 
+## Provenance
+
+This project and the underlying [bof3-decomp](https://github.com/raulcorreia7/bof3-decomp)
+decompilation diverged early and were built from a clean slate, and they contain no code from
+`loopyd`. Earlier community work by `loopyd` was limited in scope (primarily an EMI extractor
+and early experiments that were not carried forward), so the codebase here was written
+independently from scratch.
+
 ## License
 
 CC0-1.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
