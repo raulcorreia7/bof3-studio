@@ -1,0 +1,79 @@
+# bof3-studio-server
+
+Single-origin Rust HTTP server for Studio previews, minimal-slice playback, and native thin clients.
+
+## Usage
+
+```sh
+cargo run --locked -p bof3-studio-server -- \
+  --bind 127.0.0.1:8080 \
+  --disc image.bin \
+  --sector-size 2352 \
+  --serial SLUS-00422 \
+  --cue image.cue \
+  --slices-dir slices \
+  --mods-dir mods \
+  --vfs-dir vfs \
+  --previews-dir previews \
+  --engine-dir engines \
+  --engine-bin ./bof3-engine
+```
+
+All flags are optional. With no arguments, the server binds to `127.0.0.1:8080`, reports healthy
+JSON on `/api/v1/health`, returns an empty VFS index, and returns `404` for disc endpoints.
+
+The server includes no authentication or TLS. Keep inputs private, use trusted preview and engine
+code, and front remote access with authenticated HTTPS. Every response sets:
+
+- `Cross-Origin-Opener-Policy: same-origin`
+- `Cross-Origin-Embedder-Policy: require-corp`
+- `Cross-Origin-Resource-Policy: same-origin`
+- `X-Content-Type-Options: nosniff`
+
+## Unified HTTP Contract
+
+### Health and static hosting
+
+- `GET /api/v1/health`: returns `{"ok": true, "disc": <bool>, "capture": <bool>}`.
+- `GET /api/v1/engines`: returns `{"engines": ["..."]}` for top-level entries in `--engine-dir`.
+- `GET /engines/{path}`: serves files from `--engine-dir` with MIME detection (including `application/wasm`).
+- `GET /` and `GET /{path}`: serves `index.html` and static assets from `--previews-dir`.
+
+### Disc metadata and byte-range streaming
+
+Used by both Studio web previews and native HTTP disc clients (`--disc-url`).
+
+- `GET /api/v1/disc/info`: returns `{"total_bytes": <u64>, "sector_size": <u32>, "etag": "\"<uuid>\"", "serial": "<string>", "cue_text": "<string>"}`.
+  `sector_size` defaults to `2352`. Omitted `--serial` and `--cue` values are empty strings.
+  `etag` is a quoted strong validator generated per mount.
+- `GET` and `HEAD /api/v1/disc/range` and alias `GET` and `HEAD /api/v1/disc/bin`:
+  serve the exact same handler over a single immutable file handle backed by a 32-block 256 KiB LRU cache.
+  - `HEAD`: returns `200 OK` with `Content-Length`, `ETag`, and `Accept-Ranges: bytes`.
+  - `Range: bytes=first-last`: requires a single valid byte range and returns `206 Partial Content` with exact `Content-Range`, `Content-Length`, `ETag`, `Accept-Ranges: bytes`, and `Content-Type: application/octet-stream`.
+  - Missing, malformed, out-of-bounds, or multi-range headers return `416 Range Not Satisfiable` with `Content-Range: bytes */<total_bytes>`. The server never falls back to a full `200 OK` image transfer.
+  - `If-Match`: evaluated with strong ETag comparison (used by native `HttpDiscSource`). Mismatched, weak, or malformed values return `412 Precondition Failed`.
+  - `If-Range`: evaluated with strong ETag comparison (used by web clients). Stale or malformed values return `412 Precondition Failed` instead of falling back to a full image transfer.
+  - `If-None-Match`: returns `304 Not Modified` when the tag matches.
+  - In-place modification of the mounted file (length or modification timestamp change) fails closed with `409 Conflict`. Restart the server to mount a replacement image.
+
+### Virtual filesystem (VFS) and mod packs
+
+Used by Studio slice playback and native HTTP VFS clients (`--vfs-url`).
+
+- `GET /api/v1/vfs/index`: returns `{"files": [{"path": "...", "size": <u64>}]}` sorted by canonical relative `path`.
+  - When `--vfs-dir` is set, the index covers flat top-level files, nested flat directory trees (such as `emi/bin/test.emi/1`), and `.zip`/`.pk4` packs (indexed as `<pack>/<entry>`).
+  - When `--vfs-dir` is omitted and `--mods-dir` is set, the index falls back to `--mods-dir` (top-level directories and `.zip`/`.pk4` packs only).
+  - Symlinks and unsafe archive entries are excluded.
+- `GET /api/v1/vfs/{path}` and alias `GET /api/v1/vfs/file/{path}`:
+  serve an individual file from `--vfs-dir` (or `--mods-dir` fallback). Encode each path segment separately (for example `art/a%20b`).
+  - Returns `200 OK` with exact `Content-Length` for full reads, or `206 Partial Content` with exact `Content-Range` when a single `Range` header is supplied (`416` on invalid or multi-range headers).
+  - Flat files and stored ZIP entries seek directly; Deflate entries stream through bounded buffers with backpressure and stop on disconnect.
+  - Path traversal components return `400 Bad Request`; escaping symlinks and unsafe archive entries return `403 Forbidden`; requesting an archive file directly without an entry path returns `404 Not Found`.
+- `GET /api/v1/mods/list`: returns `{"packs": ["..."]}` listing top-level directories and `.zip`/`.pk4` archives in `--mods-dir`.
+- `GET /api/v1/mods/{pack}/{path}`: serves an individual pack entry from `--mods-dir` with full or single-range transfer.
+
+### Slice manifests, state, and native capture
+
+- `GET /api/v1/slices/{id}/manifest`: reads `slices/{id}/manifest.json`, validates paths and disc bounds, converts sector extents (`lba`, `count`, `sector_size`) to byte spans, merges overlapping or adjacent spans while preserving gaps, deduplicates asset references, and returns `id`, `ranges`, `assets`, and optional `state` metadata (`name`, `size`).
+- `GET /api/v1/slices/{id}/state`: streams the declared snapshot file beside `manifest.json`.
+- `POST /api/v1/capture`: accepts `{"id": "<slice>"}` when `--engine-bin` and `--slices-dir` are configured. Runs at most one capture at a time with a 60-second timeout, invokes `<engine-bin> capture --slice <id> --slices-dir <dir>` plus configured `--disc` and `--mods-dir`, buffers PNG stdout into an anonymous temporary file, and returns `image/png`.

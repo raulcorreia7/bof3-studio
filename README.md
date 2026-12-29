@@ -22,7 +22,7 @@ from [BOF3 Tools](https://github.com/raulcorreia7/bof3-tools).
 
 ```sh
 cargo run --locked -p bof3-studio-server -- --previews-dir previews --engine-dir engines \
-  --slices-dir slices --mods-dir mods --disc image.bin
+  --slices-dir slices --mods-dir mods --vfs-dir vfs --disc image.bin
 ```
 
 All inputs are optional. The server defaults to `127.0.0.1:8080` and has no authentication.
@@ -30,7 +30,9 @@ Keep the inputs private, use trusted preview and engine code, and serve remote c
 authenticated HTTPS. Open `/` for the preview's `index.html`. Use `GET /api/v1/health` to check
 disc and capture availability. `GET /api/v1/engines` lists top-level names under `engines` in
 the response. Fetch the files at `/engines/{path}`. All responses set COOP, COEP and CORP
-for same-origin isolation. Use localhost or a secure context for threaded WASM.
+for same-origin isolation. Use localhost or a secure context for threaded WASM. See
+[server/bof3-studio-server/README.md](server/bof3-studio-server/README.md) for the full
+HTTP contract shared by Studio previews and native HTTP streaming clients.
 
 For each slice, place a `manifest.json` in its own directory, e.g. `slices/intro/manifest.json`.
 Record the reads needed by the engine for that slice. Omit unused fields.
@@ -48,10 +50,11 @@ On Play, fetch `GET /api/v1/slices/intro/manifest`. It returns the slice `id`, s
 Sector numbers are zero-based in the configured flat image. The server merges adjacent
 and overlapping reads and preserves gaps. It relies on the author's dependency list.
 
-- Send one `Range: bytes=first-last` per span to `GET /api/v1/disc/range`, with inclusive
-  endpoints. A successful read returns 206. Missing, invalid or multiple ranges return 416.
-  Use HEAD for length and ETag, and If-None-Match to revalidate. Keep the image immutable.
-  Restart after changing it. The strong tag identifies one mount.
+- Send one `Range: bytes=first-last` per span to `GET /api/v1/disc/range` or its alias
+  `GET /api/v1/disc/bin`, with inclusive endpoints. A successful read returns 206. Missing,
+  invalid or multiple ranges return 416. Use HEAD for length and ETag, If-None-Match to
+  revalidate (304), and If-Match or If-Range to guard against mount changes (412 without
+  falling back to a full transfer). Keep the image immutable and restart after changing it.
 - Native clients can get `total_bytes`, `sector_size`, `etag`, `serial` and `cue_text` from
   `GET /api/v1/disc/info`. Set `--sector-size` (default 2352), `--serial` and `--cue FILE`
   for the image. Omitted serial and CUE text are empty strings. The server returns the
@@ -61,10 +64,12 @@ and overlapping reads and preserves gaps. It relies on the author's dependency l
 - Fetch individual assets at `GET /api/v1/mods/{pack}/{path}`. `GET /api/v1/mods/list`
   returns `packs` with directory names and complete ZIP and PK4 filenames. Stored and
   Deflate entries stream without extraction. Encode each URL component separately.
-- `GET /api/v1/vfs/index` lists `files` with `path` (including the pack name) and `size`
-  in bytes. Use `GET /api/v1/vfs/{pack}/{path}` or the equivalent mods URL for the bytes.
-  Both accept a single optional Range. Deflate reads decode and discard the prefix locally.
-  Slice playback can skip the full index and use just the manifest.
+- `GET /api/v1/vfs/index` lists `files` with `path` and `size` in bytes from `--vfs-dir`
+  (supporting flat files, nested directories such as `emi/bin/test.emi/1`, and ZIP/PK4
+  packs) or falls back to `--mods-dir`. Fetch bytes at `GET /api/v1/vfs/{path}` or
+  `GET /api/v1/vfs/file/{path}` (or the equivalent mods URL for packs). All accept a single
+  optional Range. Deflate reads decode and discard the prefix locally. Slice playback can
+  skip the full index and use just the manifest.
 
 To enable native capture, pass `--engine-bin` and `--slices-dir`. POST JSON `{"id":"intro"}`
 to `/api/v1/capture`. The executable must accept `capture --slice intro --slices-dir slices`

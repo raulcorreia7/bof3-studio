@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
-use headers::{AcceptRanges, ContentLength, ContentRange, ETag, HeaderMapExt, IfNoneMatch, IfRange};
+use headers::{AcceptRanges, ContentLength, ContentRange, ETag, HeaderMapExt, IfMatch, IfNoneMatch, IfRange};
 use http_range_header::parse_range_header_with_max_ranges;
 use uuid::Uuid;
 
@@ -127,6 +127,9 @@ pub(crate) async fn range(State(app): State<App>, method: Method, headers: Heade
     let mut out = HeaderMap::new();
     out.typed_insert(AcceptRanges::bytes());
     out.typed_insert(disc.tag.clone());
+    if headers.contains_key(header::IF_MATCH) && !headers.typed_get::<IfMatch>().is_some_and(|condition| condition.precondition_passes(&disc.tag)) {
+        return Ok((StatusCode::PRECONDITION_FAILED, out).into_response());
+    }
     if headers.typed_get::<IfNoneMatch>().is_some_and(|condition| !condition.precondition_passes(&disc.tag)) {
         return Ok((StatusCode::NOT_MODIFIED, out).into_response());
     }
@@ -135,7 +138,7 @@ pub(crate) async fn range(State(app): State<App>, method: Method, headers: Heade
         return Ok(out.into_response());
     }
     // Never fall back to a full image transfer on a missing or stale range.
-    if headers.typed_get::<IfRange>().is_some_and(|condition| condition.is_modified(Some(&disc.tag), None)) {
+    if headers.contains_key(header::IF_RANGE) && headers.typed_get::<IfRange>().is_none_or(|condition| condition.is_modified(Some(&disc.tag), None)) {
         return Ok((StatusCode::PRECONDITION_FAILED, out).into_response());
     }
     let Some(range) = single_range(&headers, disc.len) else {

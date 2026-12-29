@@ -34,6 +34,7 @@ async fn json_body(app: &Router, uri: &str) -> Value {
 }
 
 const DISC: &str = "/api/v1/disc/range";
+const DISC_BIN: &str = "/api/v1/disc/bin";
 
 async fn range(app: &Router, value: &str) -> Response {
     send(app, Request::get(DISC).header(header::RANGE, value).body(Body::empty()).unwrap()).await
@@ -72,7 +73,36 @@ async fn disc_transfers_only_the_requested_span_and_revalidates() {
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(response.headers()[header::ETAG], tag);
     assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
+
+    for uri in [DISC, DISC_BIN] {
+        let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "262148");
+        assert_eq!(head.headers()[header::ETAG], tag);
+
+        let matched = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, &tag).body(Body::empty()).unwrap();
+        let response = send(&app, matched).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 262143-262146/262148");
+        assert_eq!(response.headers()[header::ETAG], tag);
+        assert_eq!(bytes(response).await, "bcde");
+
+        for bad in ["\"stale\"", "W/\"stale\"", "bogus"] {
+            let mismatch = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, bad).body(Body::empty()).unwrap();
+            assert_eq!(send(&app, mismatch).await.status(), StatusCode::PRECONDITION_FAILED);
+
+            let stale_range = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_RANGE, bad).body(Body::empty()).unwrap();
+            assert_eq!(send(&app, stale_range).await.status(), StatusCode::PRECONDITION_FAILED);
+        }
+
+        let matched_range = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_RANGE, &tag).body(Body::empty()).unwrap();
+        let response = send(&app, matched_range).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes(response).await, "bcde");
+    }
+
     assert_eq!(get(&app, DISC).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(get(&app, DISC_BIN).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     for invalid in ["bytes=262148-", "bytes=0-1,4-5", "bytes=-0", "bogus"] {
         let response = range(&app, invalid).await;
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
@@ -80,6 +110,7 @@ async fn disc_transfers_only_the_requested_span_and_revalidates() {
     }
     image.set_len(1).unwrap();
     assert_eq!(range(&app, "bytes=0-0").await.status(), StatusCode::CONFLICT);
+    assert_eq!(send(&app, Request::get(DISC_BIN).header(header::RANGE, "bytes=0-0").body(Body::empty()).unwrap()).await.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -166,6 +197,82 @@ async fn serves_individual_mod_entries_and_rejects_escaping_paths_and_links() {
     }
     #[cfg(unix)]
     assert_eq!(get(&app, "/api/v1/mods/loose/link").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(bytes(get(&app, "/api/v1/vfs/file/loose/ui/icon").await).await, "loose");
+    assert_eq!(get(&app, "/api/v1/vfs/unlisted").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/api/v1/vfs/file/unlisted").await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn vfs_dir_serves_flat_directories_files_and_archives_on_both_routes() {
+    let root = tempdir().unwrap();
+    let outside = root.path().join("secret");
+    fs::write(&outside, b"secret").unwrap();
+    let vfs = root.path().join("vfs");
+    fs::create_dir_all(vfs.join("emi/bin/test.emi")).unwrap();
+    fs::create_dir_all(vfs.join("art")).unwrap();
+    let emi_entry: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+    fs::write(vfs.join("emi/bin/test.emi/1"), &emi_entry).unwrap();
+    fs::write(vfs.join("art/a b"), b"hello!").unwrap();
+    fs::write(vfs.join("top.bin"), b"topdata").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../secret", vfs.join("escape")).unwrap();
+        std::os::unix::fs::symlink("../../secret", vfs.join("emi/escape")).unwrap();
+    }
+
+    let mut pack = ZipWriter::new(File::create(vfs.join("pack.pk4")).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    pack.start_file("ui/icon", options).unwrap();
+    pack.write_all(b"pk4icon").unwrap();
+    pack.start_file("stored", options.compression_method(zip::CompressionMethod::Stored)).unwrap();
+    pack.write_all(b"stored").unwrap();
+    pack.start_file("../secret", options).unwrap();
+    pack.write_all(b"bad").unwrap();
+    pack.finish().unwrap();
+
+    let app = router(Config { vfs_dir: Some(vfs), ..Config::default() }).unwrap();
+    assert_eq!(
+        json_body(&app, "/api/v1/vfs/index").await,
+        json!({"files":[
+            {"path":"art/a b","size":6},
+            {"path":"emi/bin/test.emi/1","size":2048},
+            {"path":"pack.pk4/stored","size":6},
+            {"path":"pack.pk4/ui/icon","size":7},
+            {"path":"top.bin","size":7}
+        ]})
+    );
+
+    for prefix in ["/api/v1/vfs", "/api/v1/vfs/file"] {
+        let full = get(&app, &format!("{prefix}/emi/bin/test.emi/1")).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()[header::CONTENT_LENGTH], "2048");
+        assert_eq!(bytes(full).await, emi_entry);
+
+        let slice = send(&app, Request::get(format!("{prefix}/emi/bin/test.emi/1")).header(header::RANGE, "bytes=10-19").body(Body::empty()).unwrap()).await;
+        assert_eq!(slice.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(slice.headers()[header::CONTENT_RANGE], "bytes 10-19/2048");
+        assert_eq!(bytes(slice).await, &emi_entry[10..20]);
+
+        assert_eq!(bytes(get(&app, &format!("{prefix}/art/a%20b")).await).await, "hello!");
+        assert_eq!(bytes(get(&app, &format!("{prefix}/top.bin")).await).await, "topdata");
+        let top_slice = send(&app, Request::get(format!("{prefix}/top.bin")).header(header::RANGE, "bytes=3-6").body(Body::empty()).unwrap()).await;
+        assert_eq!(top_slice.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes(top_slice).await, "data");
+
+        assert_eq!(bytes(get(&app, &format!("{prefix}/pack.pk4/ui/icon")).await).await, "pk4icon");
+        let zip_slice = send(&app, Request::get(format!("{prefix}/pack.pk4/stored")).header(header::RANGE, "bytes=1-3").body(Body::empty()).unwrap()).await;
+        assert_eq!(zip_slice.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes(zip_slice).await, "tor");
+
+        assert_eq!(get(&app, &format!("{prefix}/pack.pk4")).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get(&app, &format!("{prefix}/%2e%2e/secret")).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(get(&app, &format!("{prefix}/pack.pk4/%2e%2e/secret")).await.status(), StatusCode::BAD_REQUEST);
+        #[cfg(unix)]
+        {
+            assert_eq!(get(&app, &format!("{prefix}/escape")).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(get(&app, &format!("{prefix}/emi/escape")).await.status(), StatusCode::FORBIDDEN);
+        }
+    }
 }
 
 #[tokio::test]

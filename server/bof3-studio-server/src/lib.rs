@@ -27,6 +27,7 @@ pub struct Config {
     pub cue_text: Option<String>,
     pub slices_dir: Option<PathBuf>,
     pub mods_dir: Option<PathBuf>,
+    pub vfs_dir: Option<PathBuf>,
     pub previews_dir: Option<PathBuf>,
     pub engine_dir: Option<PathBuf>,
     pub engine_bin: Option<PathBuf>,
@@ -37,6 +38,7 @@ struct Server {
     disc: Option<Arc<disc::Disc>>,
     slices: Option<Dir>,
     mods: Option<Dir>,
+    vfs: Option<Dir>,
     previews: Option<Dir>,
     engines: Option<Dir>,
     capture: Semaphore,
@@ -51,6 +53,7 @@ pub fn router(config: Config) -> io::Result<Router> {
         disc: config.disc.as_deref().map(disc::Disc::open).transpose()?.map(Arc::new),
         slices: config.slices_dir.as_deref().map(directory).transpose()?,
         mods: config.mods_dir.as_deref().map(directory).transpose()?,
+        vfs: config.vfs_dir.as_deref().map(directory).transpose()?,
         previews: config.previews_dir.as_deref().map(directory).transpose()?,
         engines: config.engine_dir.as_deref().map(directory).transpose()?,
         capture: Semaphore::new(1),
@@ -61,10 +64,12 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/health", get(health))
         .route("/disc/info", get(disc::info))
         .route("/disc/range", get(disc::range))
+        .route("/disc/bin", get(disc::range))
         .route("/slices/{id}/manifest", get(slices::manifest))
         .route("/slices/{id}/state", get(slices::state))
         .route("/vfs/index", get(assets::index_files))
-        .route("/vfs/{pack}/{*path}", get(assets::asset))
+        .route("/vfs/file/{*path}", get(assets::vfs_entry))
+        .route("/vfs/{*path}", get(assets::vfs_entry))
         .route("/mods/list", get(assets::packs))
         .route("/mods/{pack}/{*path}", get(assets::asset))
         .route("/engines", get(assets::engines))

@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
 use zip::{ZipArchive, result::ZipError};
 
-use crate::{App, Result, blocking, component, file_response, open, relative, status};
+use crate::{App, Result, Server, blocking, component, file_response, open, relative, status};
 
 fn archive(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("pk4"))
@@ -107,17 +107,38 @@ fn index_directory(root: &Dir, pack: &str, files: &mut Vec<Entry>) -> Result<()>
     Ok(())
 }
 
-fn index_pack(root: &Dir, pack: &str, files: &mut Vec<Entry>) -> Result<()> {
-    if root.symlink_metadata(pack).map_err(status)?.is_dir() {
-        return index_directory(root, pack, files);
-    }
-
+fn index_zip(root: &Dir, pack: &str, files: &mut Vec<Entry>) -> Result<()> {
     let zip = open_zip(root, pack)?;
     for index in 0..zip.len() {
         let item = zip.by_index_data(index).map_err(zip_status)?;
         let name = item.name().map_err(zip_status)?;
         if item.is_file() && item.enclosed_name().is_some() && relative(&name).is_ok() {
             files.push(Entry { path: format!("{pack}/{name}"), size: item.size() });
+        }
+    }
+    Ok(())
+}
+
+fn vfs_source(app: &Server) -> Option<(&Dir, bool)> {
+    app.vfs.as_ref().map(|root| (root, true)).or_else(|| app.mods.as_ref().map(|root| (root, false)))
+}
+
+fn index_root(root: &Dir, allow_root_files: bool, files: &mut Vec<Entry>) -> Result<()> {
+    for entry in root.entries().map_err(status)? {
+        let entry = entry.map_err(status)?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if component(&name).is_err() {
+            continue;
+        }
+        let kind = entry.file_type().map_err(status)?;
+        if kind.is_dir() {
+            index_directory(root, &name, files)?;
+        } else if kind.is_file() {
+            if archive(&name) {
+                index_zip(root, &name, files)?;
+            } else if allow_root_files {
+                files.push(Entry { path: name, size: entry.metadata().map_err(status)?.len() });
+            }
         }
     }
     Ok(())
@@ -131,10 +152,8 @@ pub(crate) struct Index {
 pub(crate) async fn index_files(State(app): State<App>) -> Result<Json<Index>> {
     blocking(move || {
         let mut files = Vec::new();
-        if let Some(root) = &app.mods {
-            for pack in listing(Some(root), true)? {
-                index_pack(root, &pack, &mut files)?;
-            }
+        if let Some((root, allow_root_files)) = vfs_source(&app) {
+            index_root(root, allow_root_files, &mut files)?;
         }
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Json(Index { files }))
@@ -142,37 +161,74 @@ pub(crate) async fn index_files(State(app): State<App>) -> Result<Json<Index>> {
     .await
 }
 
+fn serve_file(mut file: File, headers: &HeaderMap) -> Result<Response> {
+    transfer(headers, file.metadata().map_err(status)?.len(), move |offset, len| {
+        file.seek(SeekFrom::Start(offset)).map_err(status)?;
+        let reader = tokio::fs::File::from_std(file).take(len);
+        Ok(Body::from_stream(ReaderStream::with_capacity(reader, 65536)))
+    })
+}
+
+fn serve_pack_entry(root: &Dir, pack: &str, path: &str, headers: &HeaderMap) -> Result<Response> {
+    component(pack)?;
+    relative(path)?;
+    let kind = root.symlink_metadata(pack).map_err(status)?.file_type();
+    if kind.is_symlink() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if kind.is_dir() {
+        let file = open(&root.open_dir(pack).map_err(status)?, path)?;
+        return serve_file(file, headers);
+    }
+    if !kind.is_file() || !archive(pack) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let mut zip = open_zip(root, pack)?;
+    let index = zip.index_for_name(path).ok_or(StatusCode::NOT_FOUND)?;
+    let entry = zip.by_index(index).map_err(zip_status)?;
+    if !entry.is_file() || entry.enclosed_name().is_none() || entry.name().map_err(zip_status)? != path {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let size = entry.size();
+    let stored = entry.compression() == zip::CompressionMethod::Stored;
+    drop(entry);
+    transfer(headers, size, move |offset, len| Ok(stream_entry(zip, index, stored, offset, len)))
+}
+
+fn serve_entry(root: &Dir, allow_root_files: bool, path: &str, headers: &HeaderMap) -> Result<Response> {
+    relative(path)?;
+    let Some((head, tail)) = path.split_once('/') else {
+        if !allow_root_files {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let kind = root.symlink_metadata(path).map_err(status)?.file_type();
+        if kind.is_symlink() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !kind.is_file() || archive(path) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return serve_file(open(root, path)?, headers);
+    };
+    serve_pack_entry(root, head, tail, headers)
+}
+
 pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
     component(&pack)?;
     relative(&path)?;
     blocking(move || {
         let root = app.mods.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        let kind = root.symlink_metadata(&pack).map_err(status)?.file_type();
-        if kind.is_symlink() {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        if kind.is_dir() {
-            let mut file = open(&root.open_dir(&pack).map_err(status)?, &path)?;
-            return transfer(&headers, file.metadata().map_err(status)?.len(), move |offset, len| {
-                file.seek(SeekFrom::Start(offset)).map_err(status)?;
-                let reader = tokio::fs::File::from_std(file).take(len);
-                Ok(Body::from_stream(ReaderStream::with_capacity(reader, 65536)))
-            });
-        }
-        if !kind.is_file() || !archive(&pack) {
-            return Err(StatusCode::NOT_FOUND);
-        }
+        serve_pack_entry(root, &pack, &path, &headers)
+    })
+    .await
+}
 
-        let mut zip = open_zip(root, &pack)?;
-        let index = zip.index_for_name(&path).ok_or(StatusCode::NOT_FOUND)?;
-        let entry = zip.by_index(index).map_err(zip_status)?;
-        if !entry.is_file() || entry.enclosed_name().is_none() || entry.name().map_err(zip_status)? != path {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let size = entry.size();
-        let stored = entry.compression() == zip::CompressionMethod::Stored;
-        drop(entry);
-        transfer(&headers, size, move |offset, len| Ok(stream_entry(zip, index, stored, offset, len)))
+pub(crate) async fn vfs_entry(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
+    relative(&path)?;
+    blocking(move || {
+        let (root, allow_root_files) = vfs_source(&app).ok_or(StatusCode::NOT_FOUND)?;
+        serve_entry(root, allow_root_files, &path, &headers)
     })
     .await
 }
