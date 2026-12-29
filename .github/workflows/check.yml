@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  # Unrelated label events get their own group so they cannot cancel an active run.
+  group: >-
+    check-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci' && github.event.label.name != 'full-ci' && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -24,8 +26,13 @@ jobs:
     if: >-
       ${{
         github.event_name != 'pull_request'
-        || contains(github.event.pull_request.labels.*.name, 'ci')
-        || contains(github.event.pull_request.labels.*.name, 'full-ci')
+        || (
+          (github.event.action != 'labeled'
+            || github.event.label.name == 'ci'
+            || github.event.label.name == 'full-ci')
+          && (contains(github.event.pull_request.labels.*.name, 'ci')
+            || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        )
       }}
     runs-on: >-
       ${{
@@ -57,12 +64,12 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           if [ -d /cache ]; then
-            mkdir -p /cache/cargo-target/bof3-studio
+            mkdir -p /cache/cargo-target/bof3-studio /cache/sccache
             echo "CARGO_TARGET_DIR=/cache/cargo-target/bof3-studio" >> "$GITHUB_ENV"
-          fi
-          if command -v sccache >/dev/null 2>&1; then
-            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-            echo "SCCACHE_DIR=/cache/sccache" >> "$GITHUB_ENV"
+            if command -v sccache >/dev/null 2>&1; then
+              echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+              echo "SCCACHE_DIR=/cache/sccache" >> "$GITHUB_ENV"
+            fi
           fi
           echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8}" >> "$GITHUB_ENV"
       - if: runner.environment != 'self-hosted'
