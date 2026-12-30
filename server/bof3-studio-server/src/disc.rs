@@ -10,14 +10,14 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream;
+use futures_util::{TryStreamExt, stream};
 use headers::{AcceptRanges, ContentLength, ContentRange, ETag, HeaderMapExt, IfMatch, IfNoneMatch, IfRange};
 use http_range_header::parse_range_header_with_max_ranges;
 use uuid::Uuid;
 
 use crate::{App, Result};
 
-const BLOCK: u64 = 256 * 1024;
+const BLOCK: u64 = 64 * 1024;
 
 pub(crate) struct Disc {
     pub(crate) len: u64,
@@ -42,7 +42,7 @@ impl Disc {
         // A mount owns one immutable file handle. Remounts always invalidate partial responses,
         // even for same-size replacements, without scanning the disc at startup.
         let tag = format!("\"{}\"", Uuid::new_v4()).parse().expect("quoted UUID");
-        let blocks = lru::LruCache::new(NonZeroUsize::new(32).unwrap());
+        let blocks = lru::LruCache::new(NonZeroUsize::new(128).unwrap());
         Ok(Self { len: metadata.len(), modified: metadata.modified()?, tag, reader: Mutex::new(Reader { file, blocks }) })
     }
 
@@ -55,8 +55,7 @@ impl Disc {
         Ok(reader)
     }
 
-    fn read(&self, offset: u64, end: u64) -> io::Result<Bytes> {
-        let mut reader = self.reader()?;
+    fn read(&self, reader: &mut Reader, offset: u64, end: u64) -> io::Result<Bytes> {
         let base = offset / BLOCK * BLOCK;
         let block = match reader.blocks.get(&base) {
             Some(data) => data.clone(),
@@ -74,17 +73,28 @@ impl Disc {
 
     fn body(self: Arc<Self>, range: RangeInclusive<u64>) -> Body {
         let end = range.end() + 1;
-        Body::from_stream(stream::try_unfold(*range.start(), move |offset| {
+        let batches = stream::try_unfold(*range.start(), move |mut offset| {
             let disc = self.clone();
             async move {
                 if offset == end {
                     return Ok::<_, io::Error>(None);
                 }
-                let bytes = tokio::task::spawn_blocking(move || disc.read(offset, end)).await??;
-                let next = offset + bytes.len() as u64;
-                Ok(Some((bytes, next)))
+                // One blocking task per bounded batch. Each chunk remains a slice of a cache
+                // block and the next batch waits for downstream demand.
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = disc.reader()?;
+                    let mut chunks = Vec::with_capacity(8);
+                    while offset < end && chunks.len() < 8 {
+                        let bytes = disc.read(&mut reader, offset, end)?;
+                        offset += bytes.len() as u64;
+                        chunks.push(Ok::<_, io::Error>(bytes));
+                    }
+                    Ok(Some((stream::iter(chunks), offset)))
+                })
+                .await?
             }
-        }))
+        });
+        Body::from_stream(batches.try_flatten())
     }
 }
 

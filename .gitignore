@@ -3,6 +3,9 @@
 /bin/
 
 # Local work
+.env
+.env.*
+!.env.example
 *.bin
 *.cue
 *.iso

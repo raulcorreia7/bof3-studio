@@ -20,8 +20,9 @@ pico-args = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-zstd"] }
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

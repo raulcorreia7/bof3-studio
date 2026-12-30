@@ -18,6 +18,7 @@ use cap_std::fs::Dir;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 #[derive(Default)]
 pub struct Config {
@@ -29,6 +30,7 @@ pub struct Config {
     pub mods_dir: Option<PathBuf>,
     pub vfs_dir: Option<PathBuf>,
     pub previews_dir: Option<PathBuf>,
+    pub private_dir: Option<PathBuf>,
     pub engine_dir: Option<PathBuf>,
     pub engine_bin: Option<PathBuf>,
 }
@@ -40,6 +42,7 @@ struct Server {
     mods: Option<Dir>,
     vfs: Option<Dir>,
     previews: Option<Dir>,
+    private: Option<Dir>,
     engines: Option<Dir>,
     capture: Semaphore,
 }
@@ -55,10 +58,15 @@ pub fn router(config: Config) -> io::Result<Router> {
         mods: config.mods_dir.as_deref().map(directory).transpose()?,
         vfs: config.vfs_dir.as_deref().map(directory).transpose()?,
         previews: config.previews_dir.as_deref().map(directory).transpose()?,
+        private: config.private_dir.as_deref().map(directory).transpose()?,
         engines: config.engine_dir.as_deref().map(directory).transpose()?,
         capture: Semaphore::new(1),
         config,
     };
+
+    // Content-Range describes the original asset bytes. Only entire VFS bodies negotiate coding.
+    let compression = CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, _: &axum::http::Extensions| status == StatusCode::OK);
+    let vfs = Router::new().route("/vfs/index", get(assets::index_files)).route("/vfs/file/{*path}", get(assets::vfs_entry)).route("/vfs/{*path}", get(assets::vfs_entry)).layer(compression);
 
     let api = Router::new()
         .route("/health", get(health))
@@ -67,19 +75,28 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/disc/bin", get(disc::range))
         .route("/slices/{id}/manifest", get(slices::manifest))
         .route("/slices/{id}/state", get(slices::state))
-        .route("/vfs/index", get(assets::index_files))
-        .route("/vfs/file/{*path}", get(assets::vfs_entry))
-        .route("/vfs/{*path}", get(assets::vfs_entry))
+        .merge(vfs)
         .route("/mods/list", get(assets::packs))
         .route("/mods/{pack}/{*path}", get(assets::asset))
         .route("/engines", get(assets::engines))
         .route("/capture", post(slices::capture));
 
     Ok(Router::new()
-        .nest("/api/v1", api)
         .route("/engines/{*path}", get(assets::engine))
         .route("/", get(assets::index))
+        .route("/bof3-previews/", get(assets::index))
+        .route("/bof3-previews/private", get(assets::not_found))
+        .route("/bof3-previews/private/", get(assets::not_found))
+        .route("/bof3-previews/private/{*path}", get(assets::private_preview))
+        .route("/bof3-previews/{*path}", get(assets::preview))
         .route("/{*path}", get(assets::preview))
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Fastest)
+                .compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, ext: &axum::http::Extensions| status == StatusCode::OK && ext.get::<assets::Compressible>().is_some()),
+        )
+        .layer(middleware::from_fn(assets::revalidate))
+        .nest("/api/v1", api)
         .layer(middleware::from_fn(isolate))
         .with_state(Arc::new(app)))
 }
