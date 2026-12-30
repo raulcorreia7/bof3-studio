@@ -76,7 +76,7 @@ Used by both Studio web previews and native HTTP disc clients (`--disc-url`).
   `sector_size` defaults to `2352`. Omitted `--serial` and `--cue` values are empty strings.
   `etag` is a quoted strong validator generated per mount.
 - `GET` and `HEAD /api/v1/disc/range` and alias `GET` and `HEAD /api/v1/disc/bin`:
-  serve the exact same handler over a single immutable file handle backed by a 32-block 256 KiB LRU cache.
+  serve the exact same handler over a single immutable file handle using concurrent positional `pread` backed by a 128-block 8 MiB sharded SIEVE cache.
   - `HEAD`: returns `200 OK` with `Content-Length`, `ETag`, and `Accept-Ranges: bytes`.
   - `Range: bytes=first-last`: requires a single valid byte range and returns `206 Partial Content` with exact `Content-Range`, `Content-Length`, `ETag`, `Accept-Ranges: bytes`, and `Content-Type: application/octet-stream`.
   - Missing, malformed, out-of-bounds, or multi-range headers return `416 Range Not Satisfiable` with `Content-Range: bytes */<total_bytes>`. The server never falls back to a full `200 OK` image transfer.

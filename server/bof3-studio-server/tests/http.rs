@@ -114,6 +114,40 @@ async fn disc_transfers_only_the_requested_span_and_revalidates() {
 }
 
 #[tokio::test]
+async fn concurrent_disc_range_requests_serve_exact_bytes_via_pread() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("disc.bin");
+    // 160 * 64 KiB = 10 MiB (> 128-block sharded SIEVE capacity to exercise concurrent misses, hits, and evictions).
+    let total_len: usize = 160 * 64 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31) ^ (i >> 9)) as u8).collect();
+    fs::write(&path, &payload).unwrap();
+
+    let app = router(Config { disc: Some(path), ..Config::default() }).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for worker in 0..16usize {
+        let app = app.clone();
+        let expected = payload.clone();
+        tasks.spawn(async move {
+            for step in 0..24usize {
+                let block = (worker * 11 + step * 7) % 158;
+                let start = block * 64 * 1024 + (step * 4099) % (64 * 1024);
+                let len = 96 * 1024 + (worker * 257);
+                let end = (start + len - 1).min(expected.len() - 1);
+                let header_val = format!("bytes={start}-{end}");
+                let response = send(&app, Request::get(DISC).header(header::RANGE, header_val).body(Body::empty()).unwrap()).await;
+                assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(response.headers()[header::CONTENT_RANGE], format!("bytes {start}-{end}/{}", expected.len()));
+                let body = to_bytes(response.into_body(), len + 16).await.unwrap();
+                assert_eq!(&body[..], &expected[start..=end]);
+            }
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn slice_exposes_only_its_declared_ranges_assets_and_state() {
     let root = tempdir().unwrap();
     let scene = root.path().join("scene");

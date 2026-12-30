@@ -879,7 +879,6 @@ dependencies = [
  "futures-util",
  "headers",
  "http-range-header",
- "lru",
  "mime_guess",
  "pico-args",
  "serde",
@@ -3603,12 +3602,6 @@ checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
 dependencies = [
  "imgref",
 ]
-
-[[package]]
-name = "lru"
-version = "0.19.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a73e2c2d89a95379363dcc3c623d9775d3b198f7c381291b665d6976a3828b8a"
 
 [[package]]
 name = "lru-slab"

@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
@@ -18,17 +20,87 @@ use uuid::Uuid;
 use crate::{App, Result};
 
 const BLOCK: u64 = 64 * 1024;
+const CACHE_SHARDS: usize = 16;
+const SHARD_CAPACITY: usize = 8;
+
+struct SieveEntry {
+    base: u64,
+    data: Bytes,
+    visited: AtomicBool,
+}
+
+struct SieveShard {
+    entries: VecDeque<SieveEntry>,
+    hand: Option<usize>,
+}
+
+impl SieveShard {
+    fn new() -> Self {
+        Self { entries: VecDeque::with_capacity(SHARD_CAPACITY), hand: None }
+    }
+
+    fn get(&self, base: u64) -> Option<Bytes> {
+        for entry in &self.entries {
+            if entry.base == base {
+                entry.visited.store(true, Ordering::Relaxed);
+                return Some(entry.data.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, base: u64, data: Bytes) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.base == base) {
+            entry.data = data;
+            entry.visited.store(true, Ordering::Relaxed);
+            return;
+        }
+        if self.entries.len() >= SHARD_CAPACITY {
+            let len = self.entries.len();
+            let mut idx = self.hand.filter(|&i| i < len).unwrap_or(len - 1);
+            loop {
+                if self.entries[idx].visited.swap(false, Ordering::Relaxed) {
+                    idx = if idx == 0 { len - 1 } else { idx - 1 };
+                } else {
+                    self.entries.remove(idx);
+                    self.hand = if idx == 0 { None } else { Some(idx) };
+                    break;
+                }
+            }
+        }
+        self.entries.push_front(SieveEntry { base, data, visited: AtomicBool::new(false) });
+    }
+}
 
 pub(crate) struct Disc {
     pub(crate) len: u64,
     modified: SystemTime,
     tag: ETag,
-    reader: Mutex<Reader>,
+    file: File,
+    shards: [RwLock<SieveShard>; CACHE_SHARDS],
 }
 
-struct Reader {
-    file: File,
-    blocks: lru::LruCache<u64, Bytes>,
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 impl Disc {
@@ -42,29 +114,38 @@ impl Disc {
         // A mount owns one immutable file handle. Remounts always invalidate partial responses,
         // even for same-size replacements, without scanning the disc at startup.
         let tag = format!("\"{}\"", Uuid::new_v4()).parse().expect("quoted UUID");
-        let blocks = lru::LruCache::new(NonZeroUsize::new(128).unwrap());
-        Ok(Self { len: metadata.len(), modified: metadata.modified()?, tag, reader: Mutex::new(Reader { file, blocks }) })
+        let shards = std::array::from_fn(|_| RwLock::new(SieveShard::new()));
+        Ok(Self { len: metadata.len(), modified: metadata.modified()?, tag, file, shards })
     }
 
-    fn reader(&self) -> io::Result<std::sync::MutexGuard<'_, Reader>> {
-        let reader = self.reader.lock().map_err(|_| io::Error::other("disc reader unavailable"))?;
-        let metadata = reader.file.metadata()?;
+    fn verify_unchanged(&self) -> io::Result<()> {
+        let metadata = self.file.metadata()?;
         if metadata.len() != self.len || metadata.modified()? != self.modified {
             return Err(io::Error::other("mounted image changed"));
         }
-        Ok(reader)
+        Ok(())
     }
 
-    fn read(&self, reader: &mut Reader, offset: u64, end: u64) -> io::Result<Bytes> {
+    fn shard(&self, base: u64) -> &RwLock<SieveShard> {
+        let block_index = base / BLOCK;
+        let mixed = block_index.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48;
+        &self.shards[(mixed as usize) & (CACHE_SHARDS - 1)]
+    }
+
+    fn read(&self, offset: u64, end: u64) -> io::Result<Bytes> {
         let base = offset / BLOCK * BLOCK;
-        let block = match reader.blocks.get(&base) {
-            Some(data) => data.clone(),
+        let shard = self.shard(base);
+        let cached = shard.read().ok().and_then(|guard| guard.get(base));
+        let block = match cached {
+            Some(data) => data,
             None => {
+                // Issue positional pread outside every lock so parallel range requests never serialize.
                 let mut data = vec![0; (self.len - base).min(BLOCK) as usize];
-                reader.file.seek(SeekFrom::Start(base))?;
-                reader.file.read_exact(&mut data)?;
+                read_exact_at(&self.file, &mut data, base)?;
                 let data = Bytes::from(data);
-                reader.blocks.put(base, data.clone());
+                if let Ok(mut guard) = shard.write() {
+                    guard.insert(base, data.clone());
+                }
                 data
             }
         };
@@ -82,10 +163,9 @@ impl Disc {
                 // One blocking task per bounded batch. Each chunk remains a slice of a cache
                 // block and the next batch waits for downstream demand.
                 tokio::task::spawn_blocking(move || {
-                    let mut reader = disc.reader()?;
                     let mut chunks = Vec::with_capacity(8);
                     while offset < end && chunks.len() < 8 {
-                        let bytes = disc.read(&mut reader, offset, end)?;
+                        let bytes = disc.read(offset, end)?;
                         offset += bytes.len() as u64;
                         chunks.push(Ok::<_, io::Error>(bytes));
                     }
@@ -113,7 +193,7 @@ pub(crate) fn single_range(headers: &HeaderMap, len: u64) -> Option<RangeInclusi
 async fn mounted(app: &App) -> Result<Arc<Disc>> {
     let disc = app.disc.clone().ok_or(StatusCode::NOT_FOUND)?;
     crate::blocking(move || {
-        drop(disc.reader().map_err(|_| StatusCode::CONFLICT)?);
+        disc.verify_unchanged().map_err(|_| StatusCode::CONFLICT)?;
         Ok(disc)
     })
     .await
