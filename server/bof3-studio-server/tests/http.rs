@@ -298,6 +298,9 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let root = tempdir().unwrap();
     fs::write(root.path().join("index.html"), b"preview").unwrap();
     fs::write(root.path().join("clip.mp4"), b"0123456789").unwrap();
+    let assets_dir = root.path().join("assets");
+    fs::create_dir(&assets_dir).unwrap();
+    fs::write(assets_dir.join("app-abc123.js"), b"console.log(1);").unwrap();
     let engines = root.path().join("build");
     fs::create_dir(&engines).unwrap();
     fs::write(engines.join("engine.wasm"), b"wasm").unwrap();
@@ -310,11 +313,11 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let wasm = get(&app, "/engines/engine.wasm").await;
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, "wasm");
-    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm"] {
+    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", "/bof3-previews/assets/app-abc123.js"] {
         let response = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
         assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
         assert_eq!(response.headers()[header::VARY], "accept-encoding");
-        assert_eq!(response.headers()[header::CACHE_CONTROL], if uri.ends_with("wasm") { "public, max-age=31536000, immutable" } else { "no-cache" });
+        assert_eq!(response.headers()[header::CACHE_CONTROL], if uri.contains("/assets/") { "public, max-age=31536000, immutable" } else { "public, no-cache" });
         let tag = &response.headers()[header::ETAG];
         let cached = Request::get(uri).header(header::IF_NONE_MATCH, tag).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
         assert_eq!(send(&app, cached).await.status(), StatusCode::NOT_MODIFIED);
@@ -324,7 +327,7 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
     assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
     assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
-    assert_eq!(head.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+    assert_eq!(head.headers()[header::CACHE_CONTROL], "public, no-cache");
     let tag = head.headers()[header::ETAG].clone();
     assert!(bytes(head).await.is_empty());
     let partial = Request::get(uri).header(header::RANGE, "bytes=3-5").header(header::IF_RANGE, tag).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap();
