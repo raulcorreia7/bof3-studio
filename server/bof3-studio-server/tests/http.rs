@@ -403,3 +403,37 @@ printf 'image'
     assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
     assert_eq!(bytes(response).await, "image");
 }
+
+#[tokio::test]
+async fn plain_http_lan_omits_coop_and_coep_while_loopback_and_https_keep_them() {
+    let app = router(Config::default()).unwrap();
+
+    for (host, extra) in [
+        ("localhost:8765", None),
+        ("127.0.0.1:8765", None),
+        ("[::1]:8765", None),
+        ("192.168.100.30:8765", Some(("x-forwarded-proto", "https"))),
+        ("studio.tailnet.ts.net", Some(("forwarded", "proto=https;host=studio.tailnet.ts.net"))),
+    ] {
+        let mut req = Request::get("/api/v1/health").header(header::HOST, host);
+        if let Some((name, val)) = extra {
+            req = req.header(name, val);
+        }
+        let response = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let headers = response.headers();
+        assert_eq!(headers["cross-origin-opener-policy"], "same-origin", "host={host}");
+        assert_eq!(headers["cross-origin-embedder-policy"], "require-corp", "host={host}");
+        assert_eq!(headers["cross-origin-resource-policy"], "same-origin", "host={host}");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "host={host}");
+    }
+
+    for host in ["192.168.100.30:8765", "100.64.0.10:8765"] {
+        let req = Request::get("/api/v1/health").header(header::HOST, host).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let headers = response.headers();
+        assert!(!headers.contains_key("cross-origin-opener-policy"), "host={host}");
+        assert!(!headers.contains_key("cross-origin-embedder-policy"), "host={host}");
+        assert_eq!(headers["cross-origin-resource-policy"], "cross-origin", "host={host}");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "host={host}");
+    }
+}

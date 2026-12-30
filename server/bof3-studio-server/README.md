@@ -40,12 +40,23 @@ docker compose watch
 ```
 
 The server includes no authentication or TLS. Keep inputs private, use trusted preview and engine
-code, and front remote access with authenticated HTTPS. Every response sets:
+code, and front remote access with authenticated HTTPS. By default `docker compose up -d` binds
+`0.0.0.0:8765` and `[::]:8765` so LAN and Tailscale subnet clients can reach
+`http://<lan-ip>:8765/bof3-previews/`.
+
+Every response sets `X-Content-Type-Options: nosniff`. For trustworthy origins (`localhost`,
+`127.0.0.0/8`, `[::1]`, or HTTPS requests including `X-Forwarded-Proto: https` and
+`Forwarded: proto=https`), responses also set:
 
 - `Cross-Origin-Opener-Policy: same-origin`
 - `Cross-Origin-Embedder-Policy: require-corp`
 - `Cross-Origin-Resource-Policy: same-origin`
-- `X-Content-Type-Options: nosniff`
+
+Plain HTTP LAN and Tailscale IP origins omit `COOP` and `COEP` (which browsers ignore on
+untrustworthy origins) and send `Cross-Origin-Resource-Policy: cross-origin`. To enable
+`crossOriginIsolated` for threaded `SharedArrayBuffer` WASM over LAN or Tailscale, terminate HTTPS
+in front of the server (for example `tailscale serve --bg 8765` or a reverse proxy that forwards
+`X-Forwarded-Proto: https`).
 
 ## Unified HTTP Contract
 
