@@ -105,12 +105,42 @@ async fn health(State(app): State<App>) -> Json<Value> {
     Json(json!({"ok": true, "disc": app.disc.is_some(), "capture": app.config.engine_bin.is_some()}))
 }
 
+fn is_trustworthy_origin(request: &Request) -> bool {
+    if request.uri().scheme_str().is_some_and(|scheme| scheme.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    if request.headers().get("x-forwarded-proto").and_then(|value| value.to_str().ok()).and_then(|value| value.split(',').next()).is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    if request.headers().get(header::FORWARDED).and_then(|value| value.to_str().ok()).is_some_and(|value| {
+        value.split(',').flat_map(|entry| entry.split(';')).any(|pair| {
+            let Some((key, val)) = pair.split_once('=') else {
+                return false;
+            };
+            key.trim().eq_ignore_ascii_case("proto") && val.trim().trim_matches('"').eq_ignore_ascii_case("https")
+        })
+    }) {
+        return true;
+    }
+    let Some(raw_host) = request.headers().get(header::HOST).and_then(|value| value.to_str().ok()).or_else(|| request.uri().host()) else {
+        return true;
+    };
+    let host = if let Some(rest) = raw_host.trim().strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { raw_host.trim().split(':').next().unwrap_or("") };
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost") || lower == "::1" || lower.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn isolate(request: Request, next: Next) -> Response {
+    let trustworthy = is_trustworthy_origin(&request);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
-    headers.insert("cross-origin-embedder-policy", HeaderValue::from_static("require-corp"));
-    headers.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+    if trustworthy {
+        headers.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+        headers.insert("cross-origin-embedder-policy", HeaderValue::from_static("require-corp"));
+        headers.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+    } else {
+        headers.insert("cross-origin-resource-policy", HeaderValue::from_static("cross-origin"));
+    }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
 }
