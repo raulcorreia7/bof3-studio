@@ -15,12 +15,29 @@ cargo run --locked -p bof3-studio-server -- \
   --mods-dir mods \
   --vfs-dir vfs \
   --previews-dir previews \
+  --private-dir private \
   --engine-dir engines \
   --engine-bin ./bof3-engine
 ```
 
 All flags are optional. With no arguments, the server binds to `127.0.0.1:8080`, reports healthy
 JSON on `/api/v1/health`, returns an empty VFS index, and returns `404` for disc endpoints.
+
+## Docker Compose
+
+Copy `.env.example` to `.env` at the repository root and set `BOF3_DISC_PATH`, `BOF3_CUE_PATH`,
+and `BOF3_PREVIEWS_DIR` to your local paths. Then start the container:
+
+```sh
+docker compose up -d --build
+```
+
+Use Compose Watch during server development to rebuild and restart automatically when Rust sources
+or manifests change while preview assets stay live over the read-only bind mount:
+
+```sh
+docker compose watch
+```
 
 The server includes no authentication or TLS. Keep inputs private, use trusted preview and engine
 code, and front remote access with authenticated HTTPS. Every response sets:
@@ -38,6 +55,7 @@ code, and front remote access with authenticated HTTPS. Every response sets:
 - `GET /api/v1/engines`: returns `{"engines": ["..."]}` for top-level entries in `--engine-dir`.
 - `GET /engines/{path}`: serves files from `--engine-dir` with MIME detection (including `application/wasm`).
 - `GET /` and `GET /{path}`: serves `index.html` and static assets from `--previews-dir`.
+- `GET` and `HEAD /bof3-previews/private/{path}`: serves direct files from `--private-dir` with byte-range streaming and `Cache-Control: private, no-store` (no directory listing and excluded from `/api/v1/*`).
 
 ### Disc metadata and byte-range streaming
 

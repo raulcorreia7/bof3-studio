@@ -1,0 +1,14 @@
+.git/
+target/
+build/
+bin/
+.env
+.env.*
+!.env.example
+*.bin
+*.cue
+*.iso
+*.img
+*.wav
+*.flac
+*.ogg

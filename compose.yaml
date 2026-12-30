@@ -1,0 +1,39 @@
+services:
+  bof3-studio-server:
+    container_name: bof3-studio-server
+    build:
+      context: .
+      dockerfile: server/bof3-studio-server/Dockerfile
+    restart: unless-stopped
+    init: true
+    user: "${BOF3_UID:-1000}:${BOF3_GID:-1000}"
+    ports:
+      - "${BOF3_PORT:-8765}:8765"
+    environment:
+      BOF3_BIND: "0.0.0.0:8765"
+      BOF3_DISC: "/data/disc/track1.bin"
+      BOF3_CUE: "/data/disc/disc.cue"
+      BOF3_SERIAL: "${BOF3_DISC_SERIAL:-SLUS-00422}"
+      BOF3_PREVIEWS_DIR: "/data/previews"
+      BOF3_PRIVATE_DIR: "/data/private"
+    volumes:
+      - "${BOF3_DISC_PATH}:/data/disc/track1.bin:ro"
+      - "${BOF3_CUE_PATH}:/data/disc/disc.cue:ro"
+      - "${BOF3_PREVIEWS_DIR}:/data/previews:ro"
+      - "${BOF3_PRIVATE_DIR}:/data/private:ro"
+    develop:
+      watch:
+        - action: rebuild
+          path: server/bof3-studio-server/src
+        - action: rebuild
+          path: server/bof3-studio-server/Cargo.toml
+        - action: rebuild
+          path: Cargo.toml
+        - action: rebuild
+          path: Cargo.lock
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/api/v1/health"]
+      interval: 15s
+      timeout: 3s
+      start_period: 5s
+      retries: 3

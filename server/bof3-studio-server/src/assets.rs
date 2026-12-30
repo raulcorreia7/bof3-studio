@@ -3,19 +3,20 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cap_std::fs::Dir;
-use futures_util::stream;
-use headers::{AcceptRanges, ContentLength, ContentRange, ContentType, HeaderMapExt};
+use futures_util::{StreamExt, stream};
+use headers::{AcceptRanges, ContentLength, ContentRange, ContentType, ETag, HeaderMapExt, IfNoneMatch, IfRange};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
 use zip::{ZipArchive, result::ZipError};
 
-use crate::{App, Result, Server, blocking, component, file_response, open, relative, status};
+use crate::{App, Result, Server, blocking, component, open, relative, status};
 
 fn archive(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("pk4"))
@@ -46,22 +47,88 @@ pub(crate) async fn engines(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(json!({"engines": engines})))
 }
 
-fn static_file(root: Option<&Dir>, path: &str) -> Result<Response> {
-    let root = root.ok_or(StatusCode::NOT_FOUND)?;
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    file_response(open(root, path)?, mime.as_ref())
+#[derive(Clone)]
+pub(crate) struct Compressible;
+
+// Identifying an open file revision must never require reading the video before a seek.
+fn file_tag(file: &File) -> Result<ETag> {
+    let meta = file.metadata().map_err(status)?;
+    let modified = meta.modified().map_err(status)?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{:x}-{:x}-{:x}-{:x}", meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let id = meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default().as_nanos();
+    Ok(format!(r#""{id}-{modified:x}-{:x}""#, meta.len()).parse().expect("file revision"))
 }
 
-pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>) -> Result<Response> {
-    blocking(move || static_file(app.engines.as_ref(), &path)).await
+// Strong validators identify the selected representation, including its content coding.
+pub(crate) async fn revalidate(request: Request, next: Next) -> Response {
+    let condition = request.headers().typed_get::<IfNoneMatch>();
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let Some(mut tag) = headers.typed_get::<ETag>() else { return response };
+    if let Some(encoding) = headers.get(header::CONTENT_ENCODING) {
+        let base = headers[header::ETAG].to_str().unwrap().trim_end_matches('"');
+        tag = format!(r#"{base}-{}""#, encoding.to_str().unwrap()).parse().unwrap();
+        headers.typed_insert(tag.clone());
+    }
+    if condition.is_some_and(|value| !value.precondition_passes(&tag)) {
+        headers.remove(header::CONTENT_LENGTH);
+        headers.remove(header::CONTENT_RANGE);
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        *response.body_mut() = Body::empty();
+    }
+    response
 }
 
-pub(crate) async fn index(State(app): State<App>) -> Result<Response> {
-    blocking(move || static_file(app.previews.as_ref(), "index.html")).await
+fn static_file(root: Option<&Dir>, path: &str, mut headers: HeaderMap, private: bool) -> Result<Response> {
+    let file = open(root.ok_or(StatusCode::NOT_FOUND)?, path)?;
+    let tag = file_tag(&file)?;
+    let range = headers.contains_key(header::RANGE);
+    if headers.contains_key(header::IF_RANGE) && headers.typed_get::<IfRange>().is_none_or(|value| value.is_modified(Some(&tag), None)) {
+        headers.remove(header::RANGE);
+    }
+    let mut response = serve_file(file, &headers)?;
+    let ext = path.rsplit_once('.').map_or("", |(_, suffix)| suffix).to_ascii_lowercase();
+    let immutable = !matches!(path.rsplit('/').next(), Some("index.html" | "catalog.json")) && (path.starts_with("assets/") || matches!(ext.as_str(), "mp4" | "gif" | "webp" | "wasm"));
+    let cache = if private {
+        "private, no-store"
+    } else if immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let out = response.headers_mut();
+    out.typed_insert(tag);
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_str(mime_guess::from_path(path).first_or_octet_stream().as_ref()).unwrap());
+    if !range && matches!(ext.as_str(), "html" | "js" | "css" | "json" | "svg" | "wasm") {
+        response.extensions_mut().insert(Compressible);
+    }
+    Ok(response)
 }
 
-pub(crate) async fn preview(State(app): State<App>, Path(path): Path<String>) -> Result<Response> {
-    blocking(move || static_file(app.previews.as_ref(), &path)).await
+pub(crate) async fn not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
+    blocking(move || static_file(app.engines.as_ref(), &path, headers, false)).await
+}
+
+pub(crate) async fn index(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    blocking(move || static_file(app.previews.as_ref(), "index.html", headers, false)).await
+}
+
+pub(crate) async fn preview(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
+    blocking(move || static_file(app.previews.as_ref(), &path, headers, false)).await
+}
+
+pub(crate) async fn private_preview(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
+    blocking(move || static_file(app.private.as_ref(), &path, headers, true)).await
 }
 
 type Pack = ZipArchive<BufReader<File>>;
@@ -267,7 +334,7 @@ fn stream_entry(mut zip: Pack, index: usize, stored: bool, offset: u64, len: u64
             let _ = chunks.blocking_send(Err(error));
         }
     });
-    Body::from_stream(stream::unfold(receiver, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
+    Body::from_stream(stream::unfold(receiver, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }).fuse())
 }
 
 fn pump(mut reader: impl Read, mut skip: u64, mut len: u64, chunks: &mpsc::Sender<io::Result<Vec<u8>>>) -> io::Result<()> {

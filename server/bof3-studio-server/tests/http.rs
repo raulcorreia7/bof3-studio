@@ -242,6 +242,24 @@ async fn vfs_dir_serves_flat_directories_files_and_archives_on_both_routes() {
         ]})
     );
 
+    for uri in ["/api/v1/vfs/index", "/api/v1/vfs/top.bin", "/api/v1/vfs/file/pack.pk4/ui/icon"] {
+        for encoding in ["gzip", "zstd"] {
+            let request = Request::get(uri).header(header::ACCEPT_ENCODING, encoding).body(Body::empty()).unwrap();
+            let response = send(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
+            assert_eq!(response.headers()[header::VARY], "accept-encoding");
+            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+            assert!(!bytes(response).await.is_empty());
+        }
+    }
+    let partial = Request::get("/api/v1/vfs/top.bin").header(header::RANGE, "bytes=1-3").header(header::ACCEPT_ENCODING, "zstd, gzip").body(Body::empty()).unwrap();
+    let response = send(&app, partial).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 1-3/7");
+    assert_eq!(bytes(response).await, "opd");
+
     for prefix in ["/api/v1/vfs", "/api/v1/vfs/file"] {
         let full = get(&app, &format!("{prefix}/emi/bin/test.emi/1")).await;
         assert_eq!(full.status(), StatusCode::OK);
@@ -279,6 +297,7 @@ async fn vfs_dir_serves_flat_directories_files_and_archives_on_both_routes() {
 async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let root = tempdir().unwrap();
     fs::write(root.path().join("index.html"), b"preview").unwrap();
+    fs::write(root.path().join("clip.mp4"), b"0123456789").unwrap();
     let engines = root.path().join("build");
     fs::create_dir(&engines).unwrap();
     fs::write(engines.join("engine.wasm"), b"wasm").unwrap();
@@ -291,6 +310,66 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let wasm = get(&app, "/engines/engine.wasm").await;
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, "wasm");
+    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm"] {
+        let response = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(response.headers()[header::VARY], "accept-encoding");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], if uri.ends_with("wasm") { "public, max-age=31536000, immutable" } else { "no-cache" });
+        let tag = &response.headers()[header::ETAG];
+        let cached = Request::get(uri).header(header::IF_NONE_MATCH, tag).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
+        assert_eq!(send(&app, cached).await.status(), StatusCode::NOT_MODIFIED);
+        assert_ne!(get(&app, uri).await.headers()[header::ETAG], tag);
+    }
+    let uri = "/bof3-previews/clip.mp4";
+    let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
+    assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(head.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+    let tag = head.headers()[header::ETAG].clone();
+    assert!(bytes(head).await.is_empty());
+    let partial = Request::get(uri).header(header::RANGE, "bytes=3-5").header(header::IF_RANGE, tag).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap();
+    let response = send(&app, partial).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 3-5/10");
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(bytes(response).await, "345");
+    let whole = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
+    assert!(!whole.headers().contains_key(header::CONTENT_ENCODING));
+}
+
+#[tokio::test]
+async fn private_previews_require_direct_file_paths_and_disable_caching() {
+    let root = tempdir().unwrap();
+    let token_dir = root.path().join("tok-a1b2c3");
+    fs::create_dir(&token_dir).unwrap();
+    fs::write(token_dir.join("review.mp4"), b"0123456789").unwrap();
+    let app = router(Config { private_dir: Some(root.path().to_owned()), ..Config::default() }).unwrap();
+
+    assert_eq!(get(&app, "/bof3-previews/private").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/bof3-previews/private/").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/bof3-previews/private/tok-a1b2c3").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/bof3-previews/private/%2e%2e/secret").await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&app, "/api/v1/vfs/index").await, json!({"files":[]}));
+
+    let uri = "/bof3-previews/private/tok-a1b2c3/review.mp4";
+    let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
+    assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(head.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(bytes(head).await.is_empty());
+
+    let whole = get(&app, uri).await;
+    assert_eq!(whole.status(), StatusCode::OK);
+    assert_eq!(whole.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(bytes(whole).await, "0123456789");
+
+    let partial = send(&app, Request::get(uri).header(header::RANGE, "bytes=2-5").body(Body::empty()).unwrap()).await;
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.headers()[header::CONTENT_RANGE], "bytes 2-5/10");
+    assert_eq!(partial.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(partial.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(bytes(partial).await, "2345");
 }
 
 #[cfg(unix)]
