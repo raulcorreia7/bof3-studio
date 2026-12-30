@@ -1,12 +1,54 @@
 # Agent guide
 
-Studio is the asset editor for BOF3 EMI archives. Work in your own branch and worktree; never
-use a shared `main` or `enhanced` checkout as a workspace.
+`bof3-studio` is a two-crate Rust workspace (edition 2024, MSRV 1.100) containing the desktop GPUI
+asset editor and the HTTP streaming and preview server. Read [README.md](README.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md) first.
+
+## Workspace scope
+
+- `gui/bof3-studio` (binary `bof3-edit`): desktop GPUI editor for extracted BOF3 discs; writes
+  edits to a separate project folder and leaves the disc read-only.
+- `server/bof3-studio-server`: Rust HTTP streaming and preview server exposing `/api/v1/health`,
+  `/api/v1/disc/{info,range,bin}`, `/api/v1/vfs/{index,file}`, `/api/v1/engines`,
+  `/api/v1/mods/{list,pack/path}`, `/api/v1/slices/{id}/{manifest,state}`, `/api/v1/capture`, and
+  the isolated `/bof3-previews/private/{*path}` route. See
+  [server/bof3-studio-server/README.md](server/bof3-studio-server/README.md).
+
+## Docker, LAN, and Tailscale rules
+
+- Keep local disc, CUE, and mount paths in `.env` (gitignored); never commit local paths or retail
+  paths into `compose.yaml` or tracked files.
+- Scope `COOP`/`COEP` headers strictly to trustworthy origins (loopback plus HTTPS or
+  `X-Forwarded-Proto: https`) so plain HTTP LAN access stays free of browser console errors.
+- Set `Cache-Control: immutable` only on content-hashed assets; serve mutable media with
+  `public, no-cache` and a strong `ETag` supporting `304 Not Modified`.
+
+## Build and check gates
+
+- Iterate fast with `blaze check`, `blaze test`, and `blaze build`.
+- Before finishing, run `make check` (`cargo fmt --all --check`, `cargo clippy` with `-D warnings`
+  across `--workspace --all-targets --locked`, `cargo deny --locked check`,
+  `python3 tools/check-layers.py`, workspace tests) and `cargo build --release --locked`
+  (`cargo test --release` when verifying release behavior).
+- Retail tests skip when `BOF3_DISC_DIR` or `BOF3_DISC_IMAGE` is unset; run `make check-retail`
+  with both set to fail on skips.
 
 ## Rules
 
+- Work in a dedicated topic branch and worktree under `../bof3-studio-<topic>` (never under
+  `/tmp`, which is RAM-backed `tmpfs` on Linux); run `git config --local core.fsmonitor false` in
+  each worktree and never edit a shared `main` checkout directly.
+- Never commit game data, disc images, extracted assets, local paths, or build output. Use
+  synthetic fixtures in tests.
+- Visual or UI rendering changes require matched proofs in `bof3-previews`: compact
+  `>= 1280x720` `+faststart` H.264/AAC MP4 (`<= 3.5 MB`) using original engine `--audio-out` audio
+  only (never synthetic audio; `-an` only when genuinely silent) plus lossless WebP stills and 2x
+  crops, zero redundant GIFs, and never `bof3-status`.
+- Apply Boy Scout cleanup: delete dead or redundant files, tests, and scripts; avoid standalone
+  wrapper scripts when existing `Makefile` or Cargo targets suffice.
 - Retail game fixes belong in `bof3-decomp` `main` via pull request first, then sync through
-  `bof3-decomp` `enhanced` into the ports.
-- Mods target Enhanced; pack sources live in `bof3-modpacks`, releases in `bof3-mods`.
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for engineering rules and checks.
-- Never commit game data, disc images, extracted assets, local paths, or build output.
+  `bof3-decomp` `enhanced`. Mods target Enhanced; pack sources live in `bof3-modpacks` and
+  releases in `bof3-mods`.
+- Keep prose in present tense with sentence-case headings and one fact per home. Use zero em
+  dashes, zero en dashes, zero spaced double-hyphens, and zero AI co-author trailers. Never amend,
+  force-push, or rewrite shared history.
