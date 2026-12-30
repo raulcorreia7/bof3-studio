@@ -93,13 +93,13 @@ fn static_file(root: Option<&Dir>, path: &str, mut headers: HeaderMap, private: 
     }
     let mut response = serve_file(file, &headers)?;
     let ext = path.rsplit_once('.').map_or("", |(_, suffix)| suffix).to_ascii_lowercase();
-    let immutable = !matches!(path.rsplit('/').next(), Some("index.html" | "catalog.json")) && (path.starts_with("assets/") || matches!(ext.as_str(), "mp4" | "gif" | "webp" | "wasm"));
+    let immutable = path.starts_with("assets/");
     let cache = if private {
         "private, no-store"
     } else if immutable {
         "public, max-age=31536000, immutable"
     } else {
-        "no-cache"
+        "public, no-cache"
     };
     let out = response.headers_mut();
     out.typed_insert(tag);
