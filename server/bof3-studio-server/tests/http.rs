@@ -343,7 +343,10 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     fs::write(engines.join("bof3-enhanced/index.html"), b"<!doctype html><title>Engine</title>").unwrap();
     fs::write(engines.join("bof3-enhanced/assets/app-abc123.js"), b"export const v = 1;").unwrap();
     let app = router(Config { previews_dir: Some(root.path().to_owned()), engine_dir: Some(engines), ..Config::default() }).unwrap();
-    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"studio":false,"slices":false,"default_engine":"bof3-enhanced","engine_url":"/engines/latest/"}));
+    assert_eq!(
+        json_body(&app, "/api/v1/health").await,
+        json!({"ok":true,"disc":false,"capture":false,"studio":false,"slices":false,"mods":false,"default_engine":"bof3-enhanced","engine_url":"/engines/latest/"})
+    );
     let slices_dir = root.path().join("slices");
     fs::create_dir_all(&slices_dir).unwrap();
     let app_with_slices = router(Config { slices_dir: Some(slices_dir), ..Config::default() }).unwrap();
@@ -1271,4 +1274,24 @@ async fn capabilities_advertises_pipeline_workspace_only_when_remaster_mounted()
     let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
     assert_eq!(body["studio"], true);
     assert!(body["workspaces"].as_array().unwrap().iter().any(|v| v == "pipeline"));
+}
+
+#[tokio::test]
+async fn health_reports_mods_flag_with_and_without_mods_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let mods = dir.path().join("mods");
+    fs::create_dir_all(&mods).unwrap();
+
+    let plain = router(Config::default()).unwrap();
+    let resp = get(&plain, "/api/v1/health").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+    assert_eq!(body["mods"], false);
+
+    let with_mods = router(Config { mods_dir: Some(mods), ..Config::default() }).unwrap();
+    let resp = get(&with_mods, "/api/v1/health").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+    assert_eq!(body["studio"], false);
+    assert_eq!(body["mods"], true);
 }
