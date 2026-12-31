@@ -1,7 +1,9 @@
 mod assets;
 mod disc;
 mod meta;
+mod modpacks;
 mod mods;
+mod remaster;
 mod slices;
 
 use std::fs::File;
@@ -73,6 +75,9 @@ pub struct Config {
     pub read_only: bool,
     pub auth_token: Option<String>,
     pub mod_catalog_url: Option<String>,
+    pub remaster_work: Option<PathBuf>,
+    pub remaster_out: Option<PathBuf>,
+    pub modpacks_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -107,6 +112,9 @@ impl Config {
             ("slices", &mut self.slices_dir),
             ("projects", &mut self.workspace_dir),
             ("private", &mut self.private_dir),
+            ("remaster/work", &mut self.remaster_work),
+            ("remaster/out", &mut self.remaster_out),
+            ("modpacks", &mut self.modpacks_dir),
         ] {
             let candidate = root.join(sub);
             if target.is_none() && candidate.is_dir() {
@@ -137,6 +145,8 @@ type Result<T> = std::result::Result<T, StatusCode>;
 pub fn router(mut config: Config) -> io::Result<Router> {
     config.resolve_data_dir()?;
     let directory = |path: &Path| Dir::open_ambient_dir(path, cap_std::ambient_authority());
+    let remaster_state = remaster::RemasterState::open(config.remaster_work.as_deref(), config.remaster_out.as_deref())?;
+    let modpacks_state = modpacks::ModpacksState::open(config.modpacks_dir.as_deref())?;
     let studio = match config.workspace_dir.as_deref() {
         Some(dir) => {
             let ws = Workspace::open_or_create(dir).map_err(io::Error::other)?;
@@ -185,10 +195,16 @@ pub fn router(mut config: Config) -> io::Result<Router> {
     if let Some(studio_state) = studio {
         api = api.nest("/studio", studio_api_router(studio_state));
     }
+    if let Some(remaster_state) = remaster_state {
+        api = api.nest("/remaster", remaster::router(remaster_state));
+    }
+    if let Some(ref mp_state) = modpacks_state {
+        api = api.nest("/modpacks", modpacks::api_router(Arc::clone(mp_state)));
+    }
 
     let api = api.layer(middleware::from_fn(api_no_store)).layer(middleware::from_fn_with_state(Arc::clone(&app_arc), api_guard));
 
-    Ok(Router::new()
+    let mut root_router = Router::new()
         .route("/health", get(health))
         .route("/engines/{*path}", get(assets::engine))
         .route("/", get(assets::index))
@@ -213,18 +229,34 @@ pub fn router(mut config: Config) -> io::Result<Router> {
         )
         .layer(middleware::from_fn(assets::revalidate))
         .with_state(Arc::clone(&app_arc))
-        .nest("/api/v1", api)
-        .layer(middleware::from_fn_with_state(app_arc, isolate)))
+        .nest("/api/v1", api);
+
+    if let Some(mp_state) = modpacks_state {
+        let guarded_posts = modpacks::root_post_router(Arc::clone(&mp_state)).layer(middleware::from_fn(api_no_store)).layer(middleware::from_fn_with_state(Arc::clone(&app_arc), api_guard));
+        root_router = root_router.merge(modpacks::root_get_router(mp_state)).merge(guarded_posts);
+    }
+
+    Ok(root_router.layer(middleware::from_fn_with_state(app_arc, isolate)))
 }
 
-async fn health(State(app): State<App>) -> Result<Json<HealthResponse>> {
+#[derive(serde::Serialize)]
+struct ServerHealth {
+    #[serde(flatten)]
+    base: HealthResponse,
+    slices: bool,
+}
+
+async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
     let default_engine = blocking({
         let app = Arc::clone(&app);
         move || assets::default_engine_name(&app)
     })
     .await?;
     let engine_url = default_engine.as_ref().map(|_| "/engines/latest/".to_owned());
-    Ok(Json(HealthResponse { ok: true, disc: app.disc.is_some(), capture: app.config.engine_bin.is_some(), studio: app.studio.is_some(), default_engine, engine_url }))
+    Ok(Json(ServerHealth {
+        base: HealthResponse { ok: true, disc: app.disc.is_some(), capture: app.config.engine_bin.is_some(), studio: app.studio.is_some(), default_engine, engine_url },
+        slices: app.slices.is_some(),
+    }))
 }
 
 async fn capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
