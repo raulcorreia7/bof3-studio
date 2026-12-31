@@ -1295,3 +1295,108 @@ async fn health_reports_mods_flag_with_and_without_mods_dir() {
     assert_eq!(body["studio"], false);
     assert_eq!(body["mods"], true);
 }
+
+#[tokio::test]
+async fn multi_engine_serves_bof3_enhanced_and_openbof3_side_by_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let engines = dir.path().join("engines");
+    fs::create_dir_all(engines.join("bof3-enhanced/assets")).unwrap();
+    fs::create_dir_all(engines.join("openbof3/assets")).unwrap();
+    fs::create_dir_all(engines.join("incomplete")).unwrap();
+    fs::write(engines.join("bof3-enhanced/index.html"), b"<!doctype html><title>Enhanced</title>").unwrap();
+    fs::write(engines.join("openbof3/index.html"), b"<!doctype html><title>OpenBOF3</title>").unwrap();
+    fs::write(engines.join("openbof3/openbof.wasm"), b"wasm-openbof3").unwrap();
+    fs::write(engines.join("openbof3/assets/shell.js"), b"export const engine = 'openbof3';").unwrap();
+
+    // Default engine prefers bof3-enhanced while exposing openbof3 side-by-side.
+    let app = router(Config { engine_dir: Some(engines.clone()), ..Config::default() }).unwrap();
+    assert_eq!(
+        json_body(&app, "/api/v1/engines").await,
+        json!({
+            "engines": ["bof3-enhanced", "openbof3"],
+            "default": "bof3-enhanced",
+            "latest": "/engines/latest/",
+            "entries": [
+                {"id": "bof3-enhanced", "label": "bof3-enhanced", "url": "/engines/bof3-enhanced/", "latest": true},
+                {"id": "openbof3", "label": "openbof3", "url": "/engines/openbof3/", "latest": false}
+            ]
+        })
+    );
+
+    let redir = get(&app, "/engines/openbof3?embed=studio").await;
+    assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(redir.headers()[header::LOCATION], "/engines/openbof3/?embed=studio");
+    assert_eq!(bytes(get(&app, "/engines/openbof3/").await).await, "<!doctype html><title>OpenBOF3</title>");
+    let wasm = get(&app, "/engines/openbof3/openbof.wasm").await;
+    assert_eq!(wasm.status(), StatusCode::OK);
+    assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    let asset = get(&app, "/engines/openbof3/assets/shell.js").await;
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert_eq!(asset.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+
+    // Explicit --default-engine openbof3 switches /engines/latest/ and health.default_engine.
+    let openbof_default = router(Config { engine_dir: Some(engines), default_engine: Some("openbof3".into()), ..Config::default() }).unwrap();
+    assert_eq!(json_body(&openbof_default, "/api/v1/health").await["default_engine"], "openbof3");
+    assert_eq!(json_body(&openbof_default, "/api/v1/engines").await["default"], "openbof3");
+    assert_eq!(bytes(get(&openbof_default, "/engines/latest/").await).await, "<!doctype html><title>OpenBOF3</title>");
+
+    // Standalone openbof3-only directory auto-selects openbof3 cleanly.
+    let solo = dir.path().join("solo-engines");
+    fs::create_dir_all(solo.join("openbof3")).unwrap();
+    fs::write(solo.join("openbof3/index.html"), b"<!doctype html><title>Solo OpenBOF3</title>").unwrap();
+    let solo_app = router(Config { engine_dir: Some(solo), ..Config::default() }).unwrap();
+    assert_eq!(json_body(&solo_app, "/api/v1/engines").await["default"], "openbof3");
+    assert_eq!(bytes(get(&solo_app, "/engines/latest/").await).await, "<!doctype html><title>Solo OpenBOF3</title>");
+}
+
+#[cfg(all(feature = "editor-ffi", unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_stage3_editor_ffi_over_studio_server() {
+    if std::env::var("OPENBOF_EDITOR_HOST").ok().filter(|v| !v.trim().is_empty()).is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let app = router(Config { workspace_dir: Some(ws), ..Config::default() }).unwrap();
+
+    let caps = json_body(&app, "/api/v1/capabilities").await;
+    assert_eq!(caps["studio"], true);
+    assert_eq!(caps["engine_backend"], "dynamic_ffi");
+    assert_eq!(caps["binary_ws"], true);
+    assert_eq!(caps["sse_events"], true);
+
+    let post_json = |uri: &'static str, payload: &'static str| {
+        let app_c = app.clone();
+        async move { app_c.oneshot(Request::builder().method("POST").uri(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(payload)).unwrap()).await.unwrap() }
+    };
+
+    assert_eq!(post_json("/api/v1/studio/engine/mode", r#"{"action":"play"}"#).await.status(), StatusCode::OK);
+    assert_eq!(post_json("/api/v1/studio/engine/mode", r#"{"action":"step"}"#).await.status(), StatusCode::OK);
+    let st = json_body(&app, "/api/v1/studio/engine/status").await;
+    assert_eq!(st["mode"], "paused");
+    assert!(st["metrics"]["frame_index"].as_u64().unwrap_or(0) >= 1);
+
+    let entities = get(&app, "/api/v1/studio/engine/entities").await;
+    assert_eq!(entities.status(), StatusCode::OK);
+    assert!(!bytes(entities).await.is_empty());
+
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let app_c = app.clone();
+        tasks.push(tokio::spawn(async move {
+            let path = match i % 3 {
+                0 => "/api/v1/studio/engine/status",
+                1 => "/api/v1/studio/engine/entities",
+                _ => "/api/v1/studio/engine/frame?w=64&h=64",
+            };
+            let resp = get(&app_c, path).await;
+            assert_eq!(resp.status(), StatusCode::OK, "concurrent {i} ({path}) failed");
+        }));
+    }
+    for task in tasks {
+        task.await.expect("join concurrent task");
+    }
+
+    assert_eq!(post_json("/api/v1/studio/engine/mode", r#"{"action":"stop"}"#).await.status(), StatusCode::OK);
+}

@@ -33,6 +33,18 @@ and [CONTRIBUTING.md](CONTRIBUTING.md) first.
 - Retail tests skip when `BOF3_DISC_DIR` or `BOF3_DISC_IMAGE` is unset; run `make check-retail`
   with both set to fail on skips.
 
+## Previewing changes and PR previews
+
+- Run single-origin local previews with
+  `cargo run --locked -p bof3-studio-server -- --previews-dir <dist> --engine-dir <engines>`
+  (add `--read-only` to test public edge guards and `--default-engine <name>` when verifying
+  multi-engine layouts such as `bof3-enhanced` alongside `openbof3`).
+- To preview PR artifacts, point `--previews-dir` and `--engine-dir` at downloaded CI artifacts
+  or a sibling `bof3-previews` `dist/` build, then check `/`, `/p/<slug>/`, `/studio/`, `/play/`,
+  `/api/v1/health`, `/api/v1/capabilities`, and `/api/v1/engines` for zero 404s or console errors.
+- Whenever a change alters HTTP/WebSocket contracts, dynamic OG injection, capabilities, or
+  engine layering, link the paired `bof3-previews` PR under `## Links` in the PR description.
+
 ## Rules
 
 - Work in a dedicated topic branch and worktree under `../bof3-studio-<topic>` (never under

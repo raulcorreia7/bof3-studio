@@ -70,6 +70,31 @@ to `/api/v1/capture`. The executable must accept `capture --slice intro --slices
 plus any configured `--disc` and `--mods-dir`, write a PNG to stdout and exit successfully.
 Only one capture runs at a time, with a 60-second timeout.
 
+## Previewing changes and PR previews
+
+Run a single-origin local preview combining a built `bof3-previews` site and one or more WASM
+engine bundles:
+
+```sh
+cargo run --locked -p bof3-studio-server -- \
+  --previews-dir ../bof3-previews/dist \
+  --engine-dir engines \
+  --data-dir data
+```
+
+- `--engine-dir` (or `BOF3_ENGINES_DIR`) mounts every runnable engine subdirectory containing
+  `index.html` (such as `engines/bof3-enhanced/` and `engines/openbof3/`) under
+  `/engines/<name>/`. Pass `--default-engine <name>` (or `BOF3_DEFAULT_ENGINE`) to choose the
+  target of `/engines/latest/`, and add `--read-only` (or `BOF3_READ_ONLY=true`) to mirror
+  public edge restrictions.
+- To preview PR artifacts locally, download or build the target `bof3-previews` `dist/` archive
+  and engine bundle into `--previews-dir` and `--engine-dir`, then verify `/`, `/p/<slug>/`,
+  `/studio/`, `/play/`, `/api/v1/health`, `/api/v1/capabilities`, and `/api/v1/engines` on
+  `http://127.0.0.1:8080`.
+- When a server change updates HTTP or WebSocket contracts, dynamic OG routes, or engine
+  discovery, pair it with the corresponding `bof3-previews` PR and link that PR under `## Links`
+  in the pull request description.
+
 ## Developers
 
 `bof3-studio-server` lives in `server/bof3-studio-server` and depends on headless

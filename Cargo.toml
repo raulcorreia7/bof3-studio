@@ -11,8 +11,8 @@ repository = "https://github.com/raulcorreia7/bof3-studio"
 publish = false
 
 [workspace.dependencies]
-bof3-studio-core = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "e7ba7412bdefbe2b4f588e812ff12388628ebb66", version = "0.1.0", features = ["http"] }
-bof3-studio-schema = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "e7ba7412bdefbe2b4f588e812ff12388628ebb66", version = "0.1.0" }
+bof3-studio-core = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "d7bf9cb4ab971db6382c1f0b3627b938689c18f6", version = "0.1.0", features = ["http"] }
+bof3-studio-schema = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "d7bf9cb4ab971db6382c1f0b3627b938689c18f6", version = "0.1.0" }
 serde_json = "1.0.157"
 
 [workspace.lints.rust]

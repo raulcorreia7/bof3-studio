@@ -22,6 +22,10 @@ on:
         description: "Optional digest-pinned enhanced WASM image ref (defaults to resolving ghcr.io/raulcorreia7/bof3-enhanced-web:latest)"
         required: false
         type: string
+      openbof3_wasm_image:
+        description: "Optional digest-pinned OpenBOF3 WASM image ref (auto-resolved from ghcr.io/raulcorreia7/openbof3-web:latest when published; falls back to scratch)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -57,6 +61,7 @@ jobs:
         env:
           INPUT_PREVIEWS: ${{ inputs.previews_image || github.event.client_payload.previews_image || '' }}
           INPUT_ENHANCED: ${{ inputs.enhanced_wasm_image || github.event.client_payload.enhanced_wasm_image || '' }}
+          INPUT_OPENBOF3: ${{ inputs.openbof3_wasm_image || github.event.client_payload.openbof3_wasm_image || '' }}
         run: |
           set -euo pipefail
           resolve_ref() {
@@ -76,12 +81,32 @@ jobs:
             fi
             printf '%s@%s\n' "$repo" "$digest"
           }
+          resolve_optional_ref() {
+            local candidate="$1" repo="$2" digest=""
+            if [ -n "$candidate" ]; then
+              if [ "$candidate" = "scratch" ] || [[ "$candidate" =~ ^${repo}@sha256:[0-9a-f]{64}$ ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+              echo "error: rejected unexpected optional upstream image ref: $candidate" >&2
+              exit 1
+            fi
+            digest="$(docker buildx imagetools inspect --format '{{println .Manifest.Digest}}' "${repo}:latest" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              printf '%s@%s\n' "$repo" "$digest"
+            else
+              printf 'scratch\n'
+            fi
+          }
           previews_ref="$(resolve_ref "$INPUT_PREVIEWS" "ghcr.io/raulcorreia7/bof3-previews")"
           enhanced_ref="$(resolve_ref "$INPUT_ENHANCED" "ghcr.io/raulcorreia7/bof3-enhanced-web")"
+          openbof3_ref="$(resolve_optional_ref "$INPUT_OPENBOF3" "ghcr.io/raulcorreia7/openbof3-web")"
           echo "previews_image=${previews_ref}" >> "$GITHUB_OUTPUT"
           echo "enhanced_wasm_image=${enhanced_ref}" >> "$GITHUB_OUTPUT"
+          echo "openbof3_wasm_image=${openbof3_ref}" >> "$GITHUB_OUTPUT"
           echo "Pinned PREVIEWS_IMAGE=${previews_ref}"
           echo "Pinned ENHANCED_WASM_IMAGE=${enhanced_ref}"
+          echo "Pinned OPENBOF3_WASM_IMAGE=${openbof3_ref}"
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -93,10 +118,12 @@ jobs:
           build-args: |
             PREVIEWS_IMAGE=${{ steps.upstream.outputs.previews_image }}
             ENHANCED_WASM_IMAGE=${{ steps.upstream.outputs.enhanced_wasm_image }}
+            OPENBOF3_WASM_IMAGE=${{ steps.upstream.outputs.openbof3_wasm_image }}
           labels: |
             ${{ steps.meta.outputs.labels }}
             dev.bof3.previews.image=${{ steps.upstream.outputs.previews_image }}
             dev.bof3.enhanced-wasm.image=${{ steps.upstream.outputs.enhanced_wasm_image }}
+            dev.bof3.openbof3-wasm.image=${{ steps.upstream.outputs.openbof3_wasm_image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Write digest summary
@@ -106,4 +133,5 @@ jobs:
             echo "- Output: \`ghcr.io/raulcorreia7/bof3-studio-server@${{ steps.build.outputs.digest }}\`"
             echo "- Previews: \`${{ steps.upstream.outputs.previews_image }}\`"
             echo "- Enhanced WASM: \`${{ steps.upstream.outputs.enhanced_wasm_image }}\`"
+            echo "- OpenBOF3 WASM: \`${{ steps.upstream.outputs.openbof3_wasm_image }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
