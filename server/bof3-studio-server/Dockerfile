@@ -17,9 +17,6 @@ RUN apt-get update \
 WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
-COPY gui/bof3-studio/Cargo.toml gui/bof3-studio/Cargo.toml
-RUN mkdir -p gui/bof3-studio/src && printf 'fn main() {}\n' > gui/bof3-studio/src/main.rs
-
 COPY server/bof3-studio-server server/bof3-studio-server
 
 RUN cargo build --release -p bof3-studio-server --locked \
@@ -43,6 +40,7 @@ COPY --from=enhanced-wasm /public /opt/bof3-studio/engines/bof3-enhanced
 ENV BOF3_BIND="0.0.0.0:8765" \
     BOF3_PREVIEWS_DIR="/opt/bof3-studio/previews" \
     BOF3_ENGINES_DIR="/opt/bof3-studio/engines" \
+    BOF3_WORKSPACE_DIR="/tmp/bof3-studio-workspace" \
     BOF3_DEFAULT_ENGINE="bof3-enhanced"
 
 USER 10001:10001

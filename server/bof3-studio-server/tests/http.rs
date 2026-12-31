@@ -339,7 +339,7 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     fs::create_dir(&engines).unwrap();
     fs::write(engines.join("engine.wasm"), b"wasm").unwrap();
     let app = router(Config { previews_dir: Some(root.path().to_owned()), engine_dir: Some(engines), ..Config::default() }).unwrap();
-    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"default_engine":"engine.wasm","engine_url":"/engines/latest/"}));
+    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"studio":false,"default_engine":"engine.wasm","engine_url":"/engines/latest/"}));
     assert_eq!(get(&app, DISC).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(get(&app, "/api/v1/disc/info").await.status(), StatusCode::NOT_FOUND);
     assert_eq!(bytes(get(&app, "/").await).await, "preview");
@@ -544,4 +544,41 @@ async fn engine_directory_redirects_and_serves_index_and_health_alias() {
     let custom_latest = send(&custom_app, Request::get("/engines/latest/").body(Body::empty()).unwrap()).await;
     assert_eq!(custom_latest.status(), StatusCode::OK);
     assert_eq!(bytes(custom_latest).await, "<!doctype html><title>OpenBOF3</title>");
+}
+
+#[tokio::test]
+async fn unified_studio_api_capabilities_and_authoring_routes_mount_cleanly() {
+    let root = tempdir().unwrap();
+    let ws_dir = root.path().join("workspace");
+    let previews_dir = root.path().join("previews");
+    fs::create_dir_all(&previews_dir).unwrap();
+    fs::write(previews_dir.join("index.html"), "<!doctype html><title>Unified</title>").unwrap();
+
+    let app = router(Config { previews_dir: Some(previews_dir), workspace_dir: Some(ws_dir), ..Config::default() }).unwrap();
+
+    let health = json_body(&app, "/api/v1/health").await;
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["studio"], true);
+
+    let caps = json_body(&app, "/api/v1/capabilities").await;
+    assert_eq!(caps["schema"], 1);
+    assert_eq!(caps["studio"], true);
+    assert_eq!(caps["binary_ws"], true);
+    assert_eq!(caps["static_ui"], true);
+    assert_eq!(caps["workspaces"].as_array().map(Vec::len), Some(13));
+
+    let stats = json_body(&app, "/api/v1/studio/stats").await;
+    assert_eq!(stats["logical_assets"], 0);
+
+    let layers = json_body(&app, "/api/v1/studio/layers").await;
+    assert!(layers["stack"].is_object());
+
+    let sim_req = Request::post("/api/v1/studio/scaling/simulate")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"formula":"overdrive","dragon_trials_tier":4,"overdrive_boost":true}"#))
+        .unwrap();
+    let sim_resp = send(&app, sim_req).await;
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let sim_json: Value = serde_json::from_slice(&bytes(sim_resp).await).unwrap();
+    assert!(sim_json.to_string().contains("Overdrive"));
 }
