@@ -59,12 +59,12 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn normalize_preview_asset_path(manifest_rel: &str, asset_rel: &str) -> Option<String> {
+fn normalize_preview_asset_path(catalog_prefix: &str, manifest_rel: &str, asset_rel: &str) -> Option<String> {
     if asset_rel.starts_with("http://") || asset_rel.starts_with("https://") {
         return Some(asset_rel.to_owned());
     }
     let base_dir = manifest_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let combined = if base_dir.is_empty() { format!("previews/{asset_rel}") } else { format!("previews/{base_dir}/{asset_rel}") };
+    let combined = if base_dir.is_empty() { format!("{catalog_prefix}{asset_rel}") } else { format!("{catalog_prefix}{base_dir}/{asset_rel}") };
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
         match seg {
@@ -97,7 +97,7 @@ fn resolve_preview_track_meta(previews: &Dir, slug: &str, query: &str, site_name
     let pregenerated_og = if component(slug).is_ok() && file_exists(previews, &format!("og/{slug}.webp")) { Some(format!("/og/{slug}.webp")) } else { None };
     let target_item = query_param(query, "item").map(|raw| raw.rsplit_once('/').map_or(raw, |(_, id)| id));
 
-    let catalog_raw = read_text_file(previews, "previews/catalog.json").or_else(|| read_text_file(previews, "catalog.json"));
+    let (catalog_prefix, catalog_raw) = if let Some(raw) = read_text_file(previews, "previews/catalog.json") { ("previews/", Some(raw)) } else { ("", read_text_file(previews, "catalog.json")) };
     if let Some(raw) = catalog_raw
         && let Ok(doc) = serde_json::from_str::<Value>(&raw)
         && let Some(tracks) = doc["tracks"].as_array()
@@ -109,7 +109,7 @@ fn resolve_preview_track_meta(previews: &Dir, slug: &str, query: &str, site_name
         if image_path.is_none()
             && let Some(manifest_rel) = track["manifest"].as_str()
         {
-            let manifest_path = format!("previews/{manifest_rel}");
+            let manifest_path = format!("{catalog_prefix}{manifest_rel}");
             if let Some(mraw) = read_text_file(previews, &manifest_path)
                 && let Ok(mdoc) = serde_json::from_str::<Value>(&mraw)
                 && let Some(entries) = mdoc["entries"].as_array()
@@ -118,7 +118,7 @@ fn resolve_preview_track_meta(previews: &Dir, slug: &str, query: &str, site_name
                 if let Some(entry) = selected
                     && let Some(rel) = pick_entry_cover(entry)
                 {
-                    image_path = normalize_preview_asset_path(manifest_rel, rel);
+                    image_path = normalize_preview_asset_path(catalog_prefix, manifest_rel, rel);
                 }
             }
         }
@@ -151,6 +151,200 @@ fn origin_base(public_url: Option<&str>, headers: &HeaderMap) -> String {
     format!("{proto}://{host}")
 }
 
+struct AttrSpan {
+    name_start: usize,
+    name_end: usize,
+    val_start: usize,
+    val_end: usize,
+    has_value: bool,
+}
+
+fn is_html_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+fn scan_tag_end(bytes: &[u8], start: usize) -> usize {
+    if bytes[start..].starts_with(b"<!--") {
+        let mut i = start + 4;
+        while i + 2 < bytes.len() {
+            if &bytes[i..i + 3] == b"-->" {
+                return i + 3;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+    let mut quote: Option<u8> = None;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return i + 1,
+            None => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_raw_close_tag(bytes: &[u8], from: usize, tag_name: &[u8]) -> Option<usize> {
+    let needle_len = 2 + tag_name.len();
+    let mut i = from;
+    while i + needle_len <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + needle_len].eq_ignore_ascii_case(tag_name)
+            && bytes.get(i + needle_len).is_none_or(|&b| b == b'>' || b == b'/' || is_html_space(b))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_closing_tag(tag: &str, expected: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 3 + expected.len() || !bytes.starts_with(b"</") {
+        return false;
+    }
+    let after = 2 + expected.len();
+    bytes[2..after].eq_ignore_ascii_case(expected.as_bytes()) && matches!(bytes[after], b'>' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+fn parse_start_tag(tag: &str) -> Option<(String, bool, Vec<AttrSpan>)> {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' || *bytes.last()? != b'>' || !bytes[1].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() - 1 && !matches!(bytes[i], b'/' | b'>') && !is_html_space(bytes[i]) {
+        i += 1;
+    }
+    let name = tag[1..i].to_ascii_lowercase();
+    let mut end_before_gt = bytes.len() - 1;
+    while end_before_gt > i && is_html_space(bytes[end_before_gt - 1]) {
+        end_before_gt -= 1;
+    }
+    let self_closing = end_before_gt > i && bytes[end_before_gt - 1] == b'/';
+    let inner_end = if self_closing { end_before_gt - 1 } else { end_before_gt };
+
+    let mut attrs = Vec::new();
+    while i < inner_end {
+        while i < inner_end && (is_html_space(bytes[i]) || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= inner_end {
+            break;
+        }
+        let name_start = i;
+        while i < inner_end && !matches!(bytes[i], b'=' | b'/') && !is_html_space(bytes[i]) {
+            i += 1;
+        }
+        let name_end = i;
+        if name_start == name_end {
+            i += 1;
+            continue;
+        }
+        while i < inner_end && is_html_space(bytes[i]) {
+            i += 1;
+        }
+        if i < inner_end && bytes[i] == b'=' {
+            i += 1;
+            while i < inner_end && is_html_space(bytes[i]) {
+                i += 1;
+            }
+            if i < inner_end && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < inner_end && bytes[i] != q {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < inner_end && bytes[i] == q {
+                    i += 1;
+                }
+                attrs.push(AttrSpan { name_start, name_end, val_start, val_end, has_value: true });
+            } else {
+                let val_start = i;
+                while i < inner_end && !is_html_space(bytes[i]) {
+                    i += 1;
+                }
+                let val_end = i;
+                attrs.push(AttrSpan { name_start, name_end, val_start, val_end, has_value: true });
+            }
+        } else {
+            attrs.push(AttrSpan { name_start, name_end, val_start: name_end, val_end: name_end, has_value: false });
+        }
+    }
+    Some((name, self_closing, attrs))
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn should_strip_meta_or_canonical(tag: &str, name: &str, attrs: &[AttrSpan]) -> bool {
+    if name == "meta" {
+        return attrs.iter().filter(|a| a.has_value).any(|attr| {
+            let attr_name = &tag[attr.name_start..attr.name_end];
+            let val = tag[attr.val_start..attr.val_end].trim();
+            if attr_name.eq_ignore_ascii_case("property") {
+                starts_with_ignore_ascii_case(val, "og:") || starts_with_ignore_ascii_case(val, "twitter:")
+            } else if attr_name.eq_ignore_ascii_case("name") {
+                val.eq_ignore_ascii_case("description") || val.eq_ignore_ascii_case("bof3-base") || starts_with_ignore_ascii_case(val, "twitter:") || starts_with_ignore_ascii_case(val, "og:")
+            } else {
+                false
+            }
+        });
+    }
+    if name == "link" {
+        return attrs.iter().filter(|a| a.has_value).any(|attr| {
+            let attr_name = &tag[attr.name_start..attr.name_end];
+            if !attr_name.eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            tag[attr.val_start..attr.val_end].split_ascii_whitespace().any(|tok| tok.eq_ignore_ascii_case("canonical"))
+        });
+    }
+    false
+}
+
+fn rewrite_relative_tag_urls(tag: &str, attrs: &[AttrSpan]) -> String {
+    let mut out = String::new();
+    let mut cursor = 0;
+    for attr in attrs {
+        if !attr.has_value {
+            continue;
+        }
+        let attr_name = &tag[attr.name_start..attr.name_end];
+        if !attr_name.eq_ignore_ascii_case("src") && !attr_name.eq_ignore_ascii_case("href") && !attr_name.eq_ignore_ascii_case("poster") {
+            continue;
+        }
+        let val = &tag[attr.val_start..attr.val_end];
+        if let Some(rest) = val.strip_prefix("./")
+            && !rest.starts_with('/')
+        {
+            if out.is_empty() {
+                out.reserve(tag.len());
+            }
+            out.push_str(&tag[cursor..attr.val_start]);
+            out.push('/');
+            out.push_str(rest);
+            cursor = attr.val_end;
+        }
+    }
+    if cursor == 0 {
+        return tag.to_owned();
+    }
+    out.push_str(&tag[cursor..]);
+    out
+}
+
 fn inject_meta_tags(html: &str, meta: &PageMeta, site_name: &str, origin: &str) -> String {
     let title = escape_html(&meta.title);
     let desc = escape_html(&meta.description);
@@ -176,16 +370,98 @@ fn inject_meta_tags(html: &str, meta: &PageMeta, site_name: &str, origin: &str) 
         block.push_str(&format!("\n<meta property=\"og:image\" content=\"{img}\" />\n<meta name=\"twitter:image\" content=\"{img}\" />"));
     }
 
-    let with_title = if let (Some(start), Some(end)) = (html.find("<title>"), html.find("</title>"))
-        && start < end
-    {
-        format!("{}<title>{title}</title>{}", &html[..start], &html[end + "</title>".len()..])
-    } else {
-        block.insert_str(0, &format!("\n<title>{title}</title>"));
-        html.to_owned()
-    };
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + block.len() + 64);
+    let mut i = 0;
+    let mut replaced_title = false;
+    let mut injected = false;
 
-    if let Some(pos) = with_title.find("</head>") { format!("{}{block}\n{}", &with_title[..pos], &with_title[pos..]) } else { format!("{with_title}{block}") }
+    while i < bytes.len() {
+        let Some(rel_lt) = html[i..].find('<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        let tag_start = i + rel_lt;
+        out.push_str(&html[i..tag_start]);
+        let tag_end = scan_tag_end(bytes, tag_start);
+        let tag = &html[tag_start..tag_end];
+
+        if bytes[tag_start..].starts_with(b"<!--") {
+            out.push_str(tag);
+            i = tag_end;
+            continue;
+        }
+
+        if !injected && is_closing_tag(tag, "head") {
+            if !replaced_title {
+                out.push_str(&format!("\n<title>{title}</title>"));
+                replaced_title = true;
+            }
+            out.push_str(&block);
+            out.push('\n');
+            out.push_str(tag);
+            injected = true;
+            i = tag_end;
+            continue;
+        }
+
+        if let Some((name, self_closing, attrs)) = parse_start_tag(tag) {
+            if name == "title"
+                && !self_closing
+                && let Some(close_start) = find_raw_close_tag(bytes, tag_end, b"title")
+            {
+                let close_end = scan_tag_end(bytes, close_start);
+                out.push_str(&format!("<title>{title}</title>"));
+                replaced_title = true;
+                i = close_end;
+                continue;
+            }
+
+            if should_strip_meta_or_canonical(tag, &name, &attrs) {
+                let line_start = out.rfind('\n').map_or(0, |p| p + 1);
+                let only_ws_before = out[line_start..].bytes().all(|b| matches!(b, b' ' | b'\t'));
+                if only_ws_before {
+                    if html[tag_end..].starts_with("\r\n") {
+                        out.truncate(line_start);
+                        i = tag_end + 2;
+                        continue;
+                    }
+                    if html[tag_end..].starts_with('\n') {
+                        out.truncate(line_start);
+                        i = tag_end + 1;
+                        continue;
+                    }
+                }
+                i = tag_end;
+                continue;
+            }
+
+            out.push_str(&rewrite_relative_tag_urls(tag, &attrs));
+            i = tag_end;
+
+            if !self_closing
+                && (name == "script" || name == "style")
+                && let Some(close_start) = find_raw_close_tag(bytes, tag_end, name.as_bytes())
+            {
+                let close_end = scan_tag_end(bytes, close_start);
+                out.push_str(&html[tag_end..close_end]);
+                i = close_end;
+            }
+            continue;
+        }
+
+        out.push_str(tag);
+        i = tag_end;
+    }
+
+    if !injected {
+        if !replaced_title {
+            block.insert_str(0, &format!("\n<title>{title}</title>"));
+        }
+        out.push_str(&block);
+    }
+
+    out
 }
 
 fn render_html_page(app: &crate::Server, headers: &HeaderMap, meta: PageMeta) -> Result<Response> {
