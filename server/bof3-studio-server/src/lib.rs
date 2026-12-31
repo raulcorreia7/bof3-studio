@@ -135,6 +135,7 @@ struct Server {
     private: Option<Dir>,
     engines: Option<Dir>,
     studio: Option<Arc<StudioState>>,
+    has_remaster: bool,
     zip_cache: assets::ZipIndexCache,
     capture: Semaphore,
 }
@@ -164,6 +165,7 @@ pub fn router(mut config: Config) -> io::Result<Router> {
         private: config.private_dir.as_deref().map(directory).transpose()?,
         engines: config.engine_dir.as_deref().map(directory).transpose()?,
         studio: studio.clone(),
+        has_remaster: remaster_state.is_some(),
         zip_cache: assets::ZipIndexCache::default(),
         capture: Semaphore::new(1),
         config,
@@ -260,13 +262,13 @@ async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
 }
 
 async fn capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
-    if let Some(studio) = app.studio.as_deref() {
-        let mut payload = studio_routes::capabilities_payload(studio);
-        payload.disc_attached = app.disc.is_some() || app.config.disc_dir.is_some();
-        payload.static_ui = app.previews.is_some();
-        Json(payload)
+    let mut payload = if let Some(studio) = app.studio.as_deref() {
+        let mut p = studio_routes::capabilities_payload(studio);
+        p.disc_attached = app.disc.is_some() || app.config.disc_dir.is_some();
+        p.static_ui = app.previews.is_some();
+        p
     } else {
-        Json(CapabilitiesResponse {
+        CapabilitiesResponse {
             schema: 1,
             studio: false,
             workspaces: Vec::new(),
@@ -275,8 +277,12 @@ async fn capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
             static_ui: app.previews.is_some(),
             binary_ws: false,
             sse_events: false,
-        })
+        }
+    };
+    if app.has_remaster && !payload.workspaces.iter().any(|w| w == "pipeline") {
+        payload.workspaces.push("pipeline".to_string());
     }
+    Json(payload)
 }
 
 async fn api_no_store(request: Request, next: Next) -> Response {

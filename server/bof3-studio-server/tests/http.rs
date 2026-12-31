@@ -1239,3 +1239,36 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
         assert_eq!(csrf.status(), StatusCode::FORBIDDEN, "csrf uri={uri}");
     }
 }
+
+#[tokio::test]
+async fn capabilities_advertises_pipeline_workspace_only_when_remaster_mounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Without remaster_work: "pipeline" must not be advertised.
+    let plain = router(Config::default()).unwrap();
+    let resp = get(&plain, "/api/v1/capabilities").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+    let workspaces = body["workspaces"].as_array().unwrap();
+    assert!(!workspaces.iter().any(|v| v == "pipeline"));
+
+    // With remaster_work only (studio: false): "pipeline" is advertised.
+    let remaster_only = router(Config { remaster_work: Some(work.clone()), ..Config::default() }).unwrap();
+    let resp = get(&remaster_only, "/api/v1/capabilities").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+    assert_eq!(body["studio"], false);
+    assert!(body["workspaces"].as_array().unwrap().iter().any(|v| v == "pipeline"));
+
+    // With both workspace_dir (studio: true) and remaster_work: "pipeline" is appended.
+    let full = router(Config { workspace_dir: Some(ws), remaster_work: Some(work), ..Config::default() }).unwrap();
+    let resp = get(&full, "/api/v1/capabilities").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+    assert_eq!(body["studio"], true);
+    assert!(body["workspaces"].as_array().unwrap().iter().any(|v| v == "pipeline"));
+}
