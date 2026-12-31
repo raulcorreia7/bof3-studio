@@ -77,8 +77,10 @@ async fn disc_transfers_only_the_requested_span_and_revalidates() {
     for uri in [DISC, DISC_BIN] {
         let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
         assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
         assert_eq!(head.headers()[header::CONTENT_LENGTH], "262148");
         assert_eq!(head.headers()[header::ETAG], tag);
+        assert!(!head.headers()[header::ETAG].to_str().unwrap().starts_with("W/"));
 
         let matched = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, &tag).body(Body::empty()).unwrap();
         let response = send(&app, matched).await;
@@ -103,7 +105,7 @@ async fn disc_transfers_only_the_requested_span_and_revalidates() {
 
     assert_eq!(get(&app, DISC).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(get(&app, DISC_BIN).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-    for invalid in ["bytes=262148-", "bytes=0-1,4-5", "bytes=-0", "bogus"] {
+    for invalid in ["bytes=262148-", "bytes=0-1,4-5", "bytes=-0", "bytes=-", "bogus"] {
         let response = range(&app, invalid).await;
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */262148");
@@ -341,7 +343,11 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     fs::write(engines.join("bof3-enhanced/index.html"), b"<!doctype html><title>Engine</title>").unwrap();
     fs::write(engines.join("bof3-enhanced/assets/app-abc123.js"), b"export const v = 1;").unwrap();
     let app = router(Config { previews_dir: Some(root.path().to_owned()), engine_dir: Some(engines), ..Config::default() }).unwrap();
-    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"studio":false,"default_engine":"bof3-enhanced","engine_url":"/engines/latest/"}));
+    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"studio":false,"slices":false,"default_engine":"bof3-enhanced","engine_url":"/engines/latest/"}));
+    let slices_dir = root.path().join("slices");
+    fs::create_dir_all(&slices_dir).unwrap();
+    let app_with_slices = router(Config { slices_dir: Some(slices_dir), ..Config::default() }).unwrap();
+    assert_eq!(json_body(&app_with_slices, "/api/v1/health").await["slices"], true);
     assert_eq!(get(&app, DISC).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(get(&app, "/api/v1/disc/info").await.status(), StatusCode::NOT_FOUND);
     assert_eq!(bytes(get(&app, "/").await).await, "preview");
@@ -770,4 +776,329 @@ async fn dynamic_og_meta_injects_escaped_tags_for_preview_studio_and_play_routes
     assert!(play_html.contains("https://previews.bof3.example/play/"));
     assert!(play_html.contains(r#"<meta name="bof3-base" content="../" />"#));
     assert!(play_html.contains("https://previews.bof3.example/og/index.webp"));
+}
+
+fn make_pcm16_mono_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    buf
+}
+
+fn remaster_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let root = tempdir().unwrap();
+    let work = root.path().join("work");
+    let out = root.path().join("out");
+    let t2 = work.join("t2-prepared");
+    fs::create_dir_all(work.join("t1-extracted")).unwrap();
+    fs::create_dir_all(t2.join("sprites/bank")).unwrap();
+    fs::create_dir_all(t2.join("audio")).unwrap();
+    fs::create_dir_all(out.join("t3-generated")).unwrap();
+    fs::create_dir_all(out.join("t4-packages")).unwrap();
+
+    let sheet = t2.join("sprites/bank/s0.png");
+    fs::write(&sheet, b"\x89PNG\r\n\x1a\n0123456789abcdef0123456789abcdef").unwrap();
+    let sidecar = t2.join("sprites/bank/s0.json");
+    fs::write(&sidecar, json!({ "frames": [], "meta": { "source": sheet.to_string_lossy() } }).to_string()).unwrap();
+
+    let samples: Vec<i16> = (0..1600).map(|i| ((i as f64 * 0.2).sin() * 24_000.0) as i16).collect();
+    let wav = t2.join("audio/tone.wav");
+    fs::write(&wav, make_pcm16_mono_wav(8000, &samples)).unwrap();
+
+    fs::write(
+        t2.join("prepared.json"),
+        json!({
+            "mode": "sample",
+            "sprites": [{
+                "id": "sprite:bank:s0",
+                "category": "sprites",
+                "kind": "sprite_sheet",
+                "path": sheet.to_string_lossy(),
+                "json": sidecar.to_string_lossy()
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.path().join("secret.txt"), b"outside").unwrap();
+    (root, work, out)
+}
+
+#[tokio::test]
+async fn remaster_index_asset_file_range_tree_and_zero_host_path_leaks() {
+    let (root, work, out) = remaster_fixture();
+    let app = router(Config { remaster_work: Some(work.clone()), remaster_out: Some(out.clone()), ..Config::default() }).unwrap();
+
+    let idx_resp = get(&app, "/api/v1/remaster/index").await;
+    assert_eq!(idx_resp.status(), StatusCode::OK);
+    let idx_text = String::from_utf8(bytes(idx_resp).await.to_vec()).unwrap();
+    let idx: Value = serde_json::from_str(&idx_text).unwrap();
+    assert_eq!(idx["assets"].as_array().unwrap().len(), 1);
+    assert_eq!(idx["assets"][0]["id"], "sprite:bank:s0");
+    assert_eq!(idx["summary"]["tiers"]["t2"], true);
+
+    let asset_resp = get(&app, "/api/v1/remaster/asset/sprite:bank:s0").await;
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    let asset_text = String::from_utf8(bytes(asset_resp).await.to_vec()).unwrap();
+    let asset: Value = serde_json::from_str(&asset_text).unwrap();
+    assert_eq!(asset["files"][0]["url"], "/api/v1/remaster/file/t2/sprites/bank/s0.png");
+    assert_eq!(asset["files"][0]["rel_path"], "t2/sprites/bank/s0.png");
+    assert!(asset["sidecars"]["t2:json"].is_object());
+
+    // Zero host filesystem paths anywhere in JSON responses.
+    let raw_root = root.path().to_string_lossy();
+    let canon_root = root.path().canonicalize().unwrap().to_string_lossy().into_owned();
+    for text in [&idx_text, &asset_text] {
+        assert!(!text.contains(raw_root.as_ref()), "raw host path leaked: {text}");
+        assert!(!text.contains(&canon_root), "canonical host path leaked: {text}");
+    }
+
+    // File + Range 206 + malformed Range: bytes=- 416 + traversal rejection.
+    let full = get(&app, "/api/v1/remaster/file/t2/sprites/bank/s0.png").await;
+    assert_eq!(full.status(), StatusCode::OK);
+    let full_bytes = bytes(full).await;
+
+    let partial = app.clone().oneshot(Request::builder().uri("/api/v1/remaster/file/t2/sprites/bank/s0.png").header("range", "bytes=0-15").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes(partial).await.as_ref(), &full_bytes[..16]);
+
+    let bad_rng = app.clone().oneshot(Request::builder().uri("/api/v1/remaster/file/t2/sprites/bank/s0.png").header("range", "bytes=-").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(bad_rng.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    let traversal = get(&app, "/api/v1/remaster/file/t2/../../secret.txt").await;
+    assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+
+    let tree = json_body(&app, "/api/v1/remaster/tree/t2").await;
+    let names: Vec<&str> = tree.as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(names.contains(&"sprites"));
+    assert!(names.contains(&"prepared.json"));
+}
+
+#[tokio::test]
+async fn remaster_symphonia_peaks_decodes_wav_with_singleflight() {
+    let (_root, work, out) = remaster_fixture();
+    let app = router(Config { remaster_work: Some(work), remaster_out: Some(out), ..Config::default() }).unwrap();
+
+    let (r1, r2) = tokio::join!(get(&app, "/api/v1/remaster/peaks/t2/audio/tone.wav?n=32"), get(&app, "/api/v1/remaster/peaks/t2/audio/tone.wav?n=32"));
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b1 = bytes(r1).await;
+    let b2 = bytes(r2).await;
+    assert_eq!(b1, b2);
+
+    let doc: Value = serde_json::from_slice(&b1).unwrap();
+    let peaks = doc["peaks"].as_array().unwrap();
+    assert_eq!(peaks.len(), 32);
+    let dur = doc["duration"].as_f64().unwrap();
+    assert!((dur - 0.2).abs() < 0.01, "expected ~0.2s duration, got {dur}");
+    let max_hi = peaks.iter().filter_map(|p| p[1].as_f64()).fold(0.0_f64, f64::max);
+    let min_lo = peaks.iter().filter_map(|p| p[0].as_f64()).fold(0.0_f64, f64::min);
+    assert!(max_hi > 0.5 && min_lo < -0.5, "expected real sine peaks, got [{min_lo}, {max_hi}]");
+}
+
+#[tokio::test]
+async fn remaster_overrides_import_revert_and_read_only_csrf_guards() {
+    let (root, work, out) = remaster_fixture();
+    let app = router(Config { remaster_work: Some(work.clone()), remaster_out: Some(out.clone()), ..Config::default() }).unwrap();
+
+    // Atomic override round-trip.
+    let save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/remaster/override/sprite:bank:s0")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "fps": 12, "loop": "pingpong" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::OK);
+    let saved: Value = serde_json::from_slice(&bytes(save).await).unwrap();
+    assert_eq!(saved["override"]["fps"], 12);
+    assert_eq!(saved["override"]["schema"], "bof3-remaster-override/1");
+
+    // Atomic media import (zero host path leaked).
+    let imp = app
+        .clone()
+        .oneshot(Request::builder().method("POST").uri("/api/v1/remaster/import/sprite:bank:s0").header("x-filename", "drop.png").body(Body::from(b"\x89PNG\r\n\x1a\nfake".as_slice())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+    let imp_text = String::from_utf8(bytes(imp).await.to_vec()).unwrap();
+    assert!(!imp_text.contains(root.path().to_string_lossy().as_ref()));
+    let imp_doc: Value = serde_json::from_str(&imp_text).unwrap();
+    assert_eq!(imp_doc["override"]["imported_rel"], "overrides/imports/sprite_bank_s0.png");
+    let on_disk = work.join("t2-prepared/overrides/imports/sprite_bank_s0.png");
+    assert!(on_disk.is_file());
+
+    // Cross-site CSRF blocked by api_guard.
+    let csrf = app.clone().oneshot(Request::builder().method("POST").uri("/api/v1/remaster/revert/sprite:bank:s0").header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+    // Revert deletes override JSON and imported media file.
+    let rev = app.clone().oneshot(Request::builder().method("POST").uri("/api/v1/remaster/revert/sprite:bank:s0").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(rev.status(), StatusCode::OK);
+    let rev_doc: Value = serde_json::from_slice(&bytes(rev).await).unwrap();
+    assert_eq!(rev_doc["reverted"], true);
+    assert!(!on_disk.exists());
+
+    // BOF3_READ_ONLY blocks all mutating remaster routes with 403.
+    let ro_app = router(Config { remaster_work: Some(work), remaster_out: Some(out), read_only: true, ..Config::default() }).unwrap();
+    let ro_post = ro_app
+        .clone()
+        .oneshot(Request::builder().method("POST").uri("/api/v1/remaster/override/sprite:bank:s0").header("content-type", "application/json").body(Body::from(r#"{"fps":8}"#)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ro_post.status(), StatusCode::FORBIDDEN);
+}
+
+fn write_test_pk4(path: &std::path::Path, entries: &[(&str, &[u8])]) -> (u64, String) {
+    use sha2::{Digest, Sha256};
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            zip.start_file(*name, opts).unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let raw = cursor.into_inner();
+    fs::write(path, &raw).unwrap();
+    let digest: String = Sha256::digest(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    (raw.len() as u64, digest)
+}
+
+#[tokio::test]
+async fn modpacks_preview_zip_mix_subset_and_guards() {
+    let root = tempdir().unwrap();
+    let mp = root.path();
+    let k1 = "64x64-0123456789abcdef";
+    let k2 = "32x32-fedcba9876543210";
+
+    fs::create_dir_all(mp.join("originals")).unwrap();
+    fs::write(mp.join("originals/a.png"), b"\x89PNG\r\n\x1a\naaaa").unwrap();
+    fs::write(mp.join("originals/b.png"), b"\x89PNG\r\n\x1a\nbbbb").unwrap();
+
+    for (ed, tag_a, tag_b) in [("faithful", b"F-A".as_slice(), b"F-B".as_slice()), ("hd", b"H-A".as_slice(), b"H-B".as_slice())] {
+        let packs_dir = mp.join(format!("editions/{ed}/packs"));
+        fs::create_dir_all(&packs_dir).unwrap();
+        let (p_bytes, p_sha) = write_test_pk4(&packs_dir.join(format!("{ed}-4x.pk4")), &[("mod.toml", format!("api_version = 1\nid = \"{ed}-4x\"\nprofile = \"4x\"\n").as_bytes())]);
+        let (a_bytes, a_sha) = write_test_pk4(
+            &packs_dir.join(format!("{ed}-areas-000.pk4")),
+            &[("mod.toml", format!("api_version = 1\nid = \"{ed}-areas-000\"\ntextures = true\n").as_bytes()), (&format!("media/render/{k1}.png"), tag_a), (&format!("media/render/{k2}.png"), tag_b)],
+        );
+        fs::write(
+            packs_dir.join("catalog.json"),
+            json!({
+                "version": 1,
+                "scale": 4,
+                "packs": [
+                    { "file": format!("{ed}-4x.pk4"), "textures": [], "bytes": p_bytes, "sha256": p_sha },
+                    { "file": format!("{ed}-areas-000.pk4"), "textures": [k1, k2], "bytes": a_bytes, "sha256": a_sha }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fs::create_dir_all(mp.join("bindings")).unwrap();
+    fs::write(
+        mp.join("bindings/index.json"),
+        json!({
+            "version": 1,
+            "keys": [k1, k2],
+            "sets": [{ "id": "area:area000", "keys": [0] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app = router(Config { modpacks_dir: Some(mp.to_owned()), ..Config::default() }).unwrap();
+
+    for uri in ["/api/v1/modpacks/preview/images.zip?p=originals/a.png&p=originals/b.png", "/preview/images.zip?p=originals/a.png&p=originals/b.png"] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/zip");
+        assert!(resp.headers()[header::ETAG].to_str().unwrap().starts_with("\"preview-"));
+        let zip_bytes = bytes(resp).await;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes.as_ref())).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut a_out = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("originals/a.png").unwrap(), &mut a_out).unwrap();
+        assert_eq!(a_out, b"\x89PNG\r\n\x1a\naaaa");
+    }
+    assert_eq!(get(&app, "/preview/images.zip?p=../secret.png").await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(get(&app, "/preview/images.zip?p=originals/a.txt").await.status(), StatusCode::BAD_REQUEST);
+
+    let mix_recipe = json!({
+        "version": 1,
+        "edition": "faithful",
+        "profile": "4x",
+        "groups": ["areas"],
+        "textures": { k2: "hd" }
+    });
+    let mix_resp =
+        app.clone().oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix").header("content-type", "application/json").body(Body::from(mix_recipe.to_string())).unwrap()).await.unwrap();
+    assert_eq!(mix_resp.status(), StatusCode::OK);
+    assert_eq!(mix_resp.headers()[header::CONTENT_TYPE], "application/zip");
+    let mix_bytes = bytes(mix_resp).await;
+    let mut mix_zip = zip::ZipArchive::new(std::io::Cursor::new(mix_bytes.as_ref())).unwrap();
+    assert!(mix_zip.by_name("README.txt").is_ok());
+    assert!(mix_zip.by_name("recipe.json").is_ok());
+    assert!(mix_zip.by_name("SHA256SUMS.txt").is_ok());
+    let mut combined_pk4 = Vec::new();
+    std::io::Read::read_to_end(&mut mix_zip.by_name("mods/faithful-areas-000.pk4").unwrap(), &mut combined_pk4).unwrap();
+    let mut pk4_zip = zip::ZipArchive::new(std::io::Cursor::new(&combined_pk4)).unwrap();
+    let mut got_k1 = Vec::new();
+    let mut got_k2 = Vec::new();
+    std::io::Read::read_to_end(&mut pk4_zip.by_name(&format!("media/render/{k1}.png")).unwrap(), &mut got_k1).unwrap();
+    std::io::Read::read_to_end(&mut pk4_zip.by_name(&format!("media/render/{k2}.png")).unwrap(), &mut got_k2).unwrap();
+    assert_eq!(got_k1, b"F-A");
+    assert_eq!(got_k2, b"H-B");
+
+    for payload in [json!({ "id": "area:area000", "recipe": mix_recipe }), json!({ "keys": [k2], "recipe": mix_recipe })] {
+        let sub_resp = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix/subset").header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+        let sub_bytes = bytes(sub_resp).await;
+        let mut sub_zip = zip::ZipArchive::new(std::io::Cursor::new(sub_bytes.as_ref())).unwrap();
+        assert!(sub_zip.by_name("selection.json").is_ok());
+        assert!(sub_zip.by_name("recipe.json").is_ok());
+        assert!(sub_zip.by_name("README.txt").is_ok());
+    }
+
+    let ro_app = router(Config { modpacks_dir: Some(mp.to_owned()), read_only: true, ..Config::default() }).unwrap();
+    for uri in ["/api/v1/modpacks/mix", "/mix", "/api/v1/modpacks/mix/subset", "/mix/subset"] {
+        let ro = ro_app.clone().oneshot(Request::builder().method("POST").uri(uri).header("content-type", "application/json").body(Body::from(mix_recipe.to_string())).unwrap()).await.unwrap();
+        assert_eq!(ro.status(), StatusCode::FORBIDDEN, "read-only uri={uri}");
+
+        let csrf = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri(uri).header("content-type", "application/json").header("sec-fetch-site", "cross-site").body(Body::from(mix_recipe.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN, "csrf uri={uri}");
+    }
 }

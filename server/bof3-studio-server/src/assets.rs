@@ -147,7 +147,7 @@ pub(crate) async fn revalidate(request: Request, next: Next) -> Response {
     response
 }
 
-fn static_file(root: Option<&Dir>, path: &str, mut headers: HeaderMap, private: bool) -> Result<Response> {
+pub(crate) fn static_file(root: Option<&Dir>, path: &str, mut headers: HeaderMap, private: bool) -> Result<Response> {
     let file = open(root.ok_or(StatusCode::NOT_FOUND)?, path)?;
     let tag = file_tag(&file)?;
     let range = headers.contains_key(header::RANGE);

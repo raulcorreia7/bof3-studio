@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         println!(
-            "bof3-studio-server [--bind 127.0.0.1:8080] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--public-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--mod-catalog-url URL]"
+            "bof3-studio-server [--bind 127.0.0.1:8080] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--remaster-work DIR] [--remaster-out DIR] [--modpacks-dir DIR] [--public-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--mod-catalog-url URL]"
         );
         return Ok(());
     }
@@ -89,6 +89,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         read_only: bool_option(&mut args, "--read-only", "BOF3_READ_ONLY")?,
         auth_token: option(&mut args, "--auth-token", "BOF3_AUTH_TOKEN")?,
         mod_catalog_url: option(&mut args, "--mod-catalog-url", "BOF3_MOD_CATALOG_URL")?,
+        remaster_work: option(&mut args, "--remaster-work", "BOF3_REMASTER_WORK")?,
+        remaster_out: option(&mut args, "--remaster-out", "BOF3_REMASTER_OUT")?,
+        modpacks_dir: option(&mut args, "--modpacks-dir", "BOF3_MODPACKS_DIR")?,
     };
     if !args.finish().is_empty() {
         return Err("unexpected argument, see --help".into());
