@@ -8,9 +8,20 @@ on:
       - "Cargo.lock"
       - "server/bof3-studio-server/**"
       - ".github/workflows/server-image.yml"
+  repository_dispatch:
+    types: [upstream-image-updated]
   schedule:
     - cron: "0 5 * * *"
   workflow_dispatch:
+    inputs:
+      previews_image:
+        description: "Optional digest-pinned previews image ref (defaults to resolving ghcr.io/raulcorreia7/bof3-previews:latest)"
+        required: false
+        type: string
+      enhanced_wasm_image:
+        description: "Optional digest-pinned enhanced WASM image ref (defaults to resolving ghcr.io/raulcorreia7/bof3-enhanced-web:latest)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -41,13 +52,58 @@ jobs:
           tags: |
             type=raw,value=latest
             type=sha,prefix=sha-
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: upstream
+        name: Resolve upstream image digests
+        env:
+          INPUT_PREVIEWS: ${{ inputs.previews_image || github.event.client_payload.previews_image || '' }}
+          INPUT_ENHANCED: ${{ inputs.enhanced_wasm_image || github.event.client_payload.enhanced_wasm_image || '' }}
+        run: |
+          set -euo pipefail
+          resolve_ref() {
+            local candidate="$1" repo="$2" digest=""
+            if [ -n "$candidate" ]; then
+              if [[ "$candidate" =~ ^${repo}@sha256:[0-9a-f]{64}$ ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+              echo "error: rejected unexpected upstream image ref: $candidate" >&2
+              exit 1
+            fi
+            digest="$(docker buildx imagetools inspect --format '{{println .Manifest.Digest}}' "${repo}:latest" | tr -d '[:space:]')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "error: failed to resolve digest for ${repo}:latest (got '${digest}')" >&2
+              exit 1
+            fi
+            printf '%s@%s\n' "$repo" "$digest"
+          }
+          previews_ref="$(resolve_ref "$INPUT_PREVIEWS" "ghcr.io/raulcorreia7/bof3-previews")"
+          enhanced_ref="$(resolve_ref "$INPUT_ENHANCED" "ghcr.io/raulcorreia7/bof3-enhanced-web")"
+          echo "previews_image=${previews_ref}" >> "$GITHUB_OUTPUT"
+          echo "enhanced_wasm_image=${enhanced_ref}" >> "$GITHUB_OUTPUT"
+          echo "Pinned PREVIEWS_IMAGE=${previews_ref}"
+          echo "Pinned ENHANCED_WASM_IMAGE=${enhanced_ref}"
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: server/bof3-studio-server/Dockerfile
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            PREVIEWS_IMAGE=${{ steps.upstream.outputs.previews_image }}
+            ENHANCED_WASM_IMAGE=${{ steps.upstream.outputs.enhanced_wasm_image }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            dev.bof3.previews.image=${{ steps.upstream.outputs.previews_image }}
+            dev.bof3.enhanced-wasm.image=${{ steps.upstream.outputs.enhanced_wasm_image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Write digest summary
+        run: |
+          {
+            echo "### bof3-studio-server image digests"
+            echo "- Output: \`ghcr.io/raulcorreia7/bof3-studio-server@${{ steps.build.outputs.digest }}\`"
+            echo "- Previews: \`${{ steps.upstream.outputs.previews_image }}\`"
+            echo "- Enhanced WASM: \`${{ steps.upstream.outputs.enhanced_wasm_image }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
