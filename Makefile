@@ -36,8 +36,9 @@ export CARGO_BUILD_JOBS ?= $(JOBS)
 endif
 NEXTEST := $(shell command -v cargo-nextest 2>/dev/null || true)
 TEST_RUN := $(if $(NEXTEST),cargo nextest run,cargo test)
+BLAZE := $(shell command -v blaze 2>/dev/null || true)
 
-.PHONY: help setup doctor build test format lint check check-retail clean distclean need-cargo need-deny
+.PHONY: help setup doctor dev build test format format-check lint check-fast check check-retail clean distclean need-cargo need-deny
 
 help: ## List the targets (default).
 	@echo "bof3-studio: the BOF3 Studio editor (cargo)"
@@ -58,6 +59,9 @@ doctor: ## List the host tools the targets need and which are missing.
 	  if command -v $$t >/dev/null 2>&1; then printf '  ok       %s\n' $$t; else printf '  MISSING  %s\n' $$t; m=1; fi; done; \
 	  [ $$m = 0 ] || { echo "make: install the missing tools (cargo-deny: make setup)" >&2; exit 1; }
 
+dev: need-cargo ## Fast workspace check (blaze check if available, else cargo check).
+	$(if $(BLAZE),blaze check,cargo check --workspace --locked --all-targets)
+
 build: need-cargo ## Build the release workspace.
 	cargo build --release --workspace --locked
 
@@ -67,9 +71,17 @@ test: need-cargo ## Run the workspace tests; retail tests skip without the disc.
 format: need-cargo ## Format with cargo fmt; CHECK=1 only verifies.
 	cargo fmt --all $(if $(filter 1,$(CHECK)),--check)
 
+format-check: ## Check formatting with cargo fmt without writing files.
+	$(MAKE) format CHECK=1
+
 lint: need-deny ## Run clippy with warnings denied, cargo deny and the repository checks.
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cargo deny --locked check
+	python3 tools/check-layers.py
+
+check-fast: ## Fast gate: format check, workspace check, and layer check.
+	$(MAKE) format CHECK=1
+	$(MAKE) dev
 	python3 tools/check-layers.py
 
 check: ## The full gate: format check, lint and test.
