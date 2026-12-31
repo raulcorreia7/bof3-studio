@@ -62,9 +62,9 @@ in front of the server (for example `tailscale serve --bg 8765` or a reverse pro
 
 ### Health and static hosting
 
-- `GET /api/v1/health` and `GET /health`: return `{"ok": true, "disc": <bool>, "capture": <bool>}`.
-- `GET /api/v1/engines`: returns `{"engines": ["..."]}` for top-level entries in `--engine-dir`.
-- `GET /engines/{path}`: serves files from `--engine-dir` with MIME detection (including `application/wasm`). Requesting an engine directory with a trailing slash (`/engines/{name}/`) serves `{name}/index.html`; omitting the trailing slash redirects (`307`) to `/engines/{name}/` while preserving query parameters such as `?embed=studio`.
+- `GET /api/v1/health` and `GET /health`: return `{"ok": true, "disc": <bool>, "capture": <bool>, "default_engine": <string|null>, "engine_url": <"/engines/latest/"|null>}`.
+- `GET /api/v1/engines`: returns `{"engines": ["..."], "default": <string|null>, "latest": <"/engines/latest/"|null>, "entries": [{"id", "label", "url", "latest"}]}` for top-level entries in `--engine-dir`. Set `--default-engine` (`BOF3_DEFAULT_ENGINE`) to pin the preferred engine (defaults to `bof3-enhanced` when present, else the first engine).
+- `GET /engines/{path}` and `/engines/latest/{path}`: serve files from `--engine-dir` with MIME detection (including `application/wasm`). `/engines/latest/` aliases the preferred engine. Requesting an engine directory with a trailing slash (`/engines/latest/` or `/engines/{name}/`) serves `index.html`; omitting the trailing slash redirects (`307`) with the trailing slash while preserving query parameters such as `?embed=studio`.
 - `GET /` and `GET /{path}`: serves `index.html` and static assets from `--previews-dir`.
 - `GET` and `HEAD /bof3-previews/private/{path}`: serves direct files from `--private-dir` with byte-range streaming and `Cache-Control: private, no-store` (no directory listing and excluded from `/api/v1/*`).
 

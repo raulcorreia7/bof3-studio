@@ -42,7 +42,8 @@ COPY --from=enhanced-wasm /public /opt/bof3-studio/engines/bof3-enhanced
 
 ENV BOF3_BIND="0.0.0.0:8765" \
     BOF3_PREVIEWS_DIR="/opt/bof3-studio/previews" \
-    BOF3_ENGINES_DIR="/opt/bof3-studio/engines"
+    BOF3_ENGINES_DIR="/opt/bof3-studio/engines" \
+    BOF3_DEFAULT_ENGINE="bof3-enhanced"
 
 USER 10001:10001
 EXPOSE 8765
