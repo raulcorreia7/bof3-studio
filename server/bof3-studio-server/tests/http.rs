@@ -778,6 +778,143 @@ async fn dynamic_og_meta_injects_escaped_tags_for_preview_studio_and_play_routes
     assert!(play_html.contains("https://previews.bof3.example/og/index.webp"));
 }
 
+#[tokio::test]
+async fn dynamic_meta_rewrites_relative_assets_and_deduplicates_head_tags() {
+    let root = tempdir().unwrap();
+    let previews = root.path();
+    fs::create_dir_all(previews.join("assets")).unwrap();
+    fs::create_dir_all(previews.join("og")).unwrap();
+    fs::create_dir_all(previews.join("hero-track")).unwrap();
+    fs::write(previews.join("assets/index-abc123.js"), b"export const boot = 1;").unwrap();
+    fs::write(previews.join("assets/chunk-xyz.js"), b"export const chunk = 2;").unwrap();
+    fs::write(previews.join("assets/index-def456.css"), b"body { color: #fff; }").unwrap();
+    fs::write(previews.join("favicon.ico"), b"ico").unwrap();
+    fs::write(previews.join("favicon.svg"), b"<svg/>").unwrap();
+    fs::write(previews.join("og/index.webp"), b"webp-index").unwrap();
+    fs::write(previews.join("og/hero-track.webp"), b"webp-hero").unwrap();
+    fs::write(
+        previews.join("catalog.json"),
+        json!({
+            "schema": 1,
+            "tracks": [{
+                "id": "hero-track",
+                "title": "Hero Lighting",
+                "summary": "Real-time before/after comparison.",
+                "manifest": "hero-track/manifest.json"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let template = r##"<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#080a0e">
+<meta name="description" content="Stale homepage description > with angle bracket">
+<meta name="bof3-base" content="./">
+<title>BOF3 Previews | Visual Compare Studio</title>
+<link rel="canonical" href="https://raulcorreia7.github.io/bof3-previews/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="BOF3 Previews">
+<meta content="Reversed attr order" property="og:title" />
+<meta property="og:description" content="Stale OG description">
+<meta property="og:url" content="https://raulcorreia7.github.io/bof3-previews/">
+<meta property="og:image" content="https://raulcorreia7.github.io/bof3-previews/og/index.webp">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Stale homepage alt">
+<meta name='twitter:card' content='summary'>
+<meta name="twitter:title" content="Stale Twitter Title">
+<meta name="twitter:description" content="Stale Twitter Desc">
+<meta name="twitter:image" content="https://raulcorreia7.github.io/bof3-previews/og/index.webp">
+<link rel="icon" href="data:,">
+<link rel="icon" href="./favicon.ico">
+<link rel="icon" type="image/svg+xml" href='./favicon.svg'>
+<link rel="preload" href=".//evil.example/keep.js">
+<script>
+  var keepPath = "./assets/keep-in-js.js";
+</script>
+  <script type="module" crossorigin src="./assets/index-abc123.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/chunk-xyz.js">
+  <link rel="stylesheet" crossorigin href="./assets/index-def456.css">
+</head>
+<body><div id="page"></div></body>
+</html>"##;
+    fs::write(previews.join("index.html"), template).unwrap();
+
+    let app =
+        router(Config { previews_dir: Some(previews.to_owned()), public_url: Some("https://previews.bof3.example".into()), site_name: Some("BOF3 Studio & Previews".into()), ..Config::default() })
+            .unwrap();
+
+    for (uri, expected_canonical) in [
+        ("/p/hero-track", "https://previews.bof3.example/p/hero-track/"),
+        ("/p/hero-track/", "https://previews.bof3.example/p/hero-track/"),
+        ("/studio", "https://previews.bof3.example/studio/"),
+        ("/studio/", "https://previews.bof3.example/studio/"),
+        ("/studio/lighting", "https://previews.bof3.example/studio/lighting/"),
+        ("/studio/lighting/", "https://previews.bof3.example/studio/lighting/"),
+        ("/play", "https://previews.bof3.example/play/"),
+        ("/play/", "https://previews.bof3.example/play/"),
+    ] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "route={uri}");
+        let html = String::from_utf8(bytes(resp).await.to_vec()).unwrap();
+
+        // 1) Relative ./assets/ and ./ favicon refs rewritten to root-relative paths.
+        assert!(!html.contains("src=\"./"), "relative src leaked on {uri}: {html}");
+        assert!(!html.contains("src='./"), "relative single-quoted src leaked on {uri}: {html}");
+        assert!(!html.contains("href=\"./assets/"), "relative assets href leaked on {uri}: {html}");
+        assert!(!html.contains("href=\"./favicon"), "relative favicon href leaked on {uri}: {html}");
+        assert!(!html.contains("href='./"), "relative single-quoted href leaked on {uri}: {html}");
+        assert!(html.contains(r#"src="/assets/index-abc123.js""#), "rewritten JS missing on {uri}: {html}");
+        assert!(html.contains(r#"href="/assets/chunk-xyz.js""#), "rewritten modulepreload missing on {uri}: {html}");
+        assert!(html.contains(r#"href="/assets/index-def456.css""#), "rewritten CSS missing on {uri}: {html}");
+        assert!(html.contains(r#"href="/favicon.ico""#), "rewritten favicon.ico missing on {uri}: {html}");
+        assert!(html.contains("href='/favicon.svg'"), "rewritten favicon.svg missing on {uri}: {html}");
+        assert!(html.contains(r#"href="data:,""#), "data URI icon must stay intact on {uri}: {html}");
+        assert!(html.contains(r#"href=".//evil.example/keep.js""#), "protocol-relative bypass must not rewrite .// on {uri}: {html}");
+        assert!(html.contains(r#"var keepPath = "./assets/keep-in-js.js";"#), "inline script body must stay untouched on {uri}: {html}");
+
+        // 2) Preserved non-OG head tags.
+        assert!(html.contains(r#"<meta charset="utf-8">"#), "charset missing on {uri}");
+        assert!(html.contains(r#"name="viewport""#), "viewport missing on {uri}");
+        assert!(html.contains(r#"name="theme-color""#), "theme-color missing on {uri}");
+
+        // 3) Zero duplicate OG, Twitter, description, bof3-base, canonical, or title tags.
+        assert!(html.contains(&format!(r#"<link rel="canonical" href="{expected_canonical}" />"#)), "expected canonical missing on {uri}: {html}");
+        assert!(!html.contains("https://raulcorreia7.github.io/bof3-previews/"), "stale homepage URL leaked on {uri}: {html}");
+        assert!(!html.contains("og:image:width"), "stale og:image:width leaked on {uri}: {html}");
+        assert!(!html.contains("og:image:height"), "stale og:image:height leaked on {uri}: {html}");
+        assert!(!html.contains("og:image:alt"), "stale og:image:alt leaked on {uri}: {html}");
+        for needle in [
+            "<title>",
+            r#"rel="canonical""#,
+            r#"name="description""#,
+            r#"name="bof3-base""#,
+            r#"property="og:type""#,
+            r#"property="og:site_name""#,
+            r#"property="og:title""#,
+            r#"property="og:description""#,
+            r#"property="og:url""#,
+            r#"property="og:image""#,
+            r#"name="twitter:card""#,
+            r#"name="twitter:title""#,
+            r#"name="twitter:description""#,
+            r#"name="twitter:image""#,
+        ] {
+            assert_eq!(html.matches(needle).count(), 1, "expected exactly 1 occurrence of {needle} on {uri}, got:\n{html}");
+        }
+    }
+
+    // 4) Rewritten root-relative bundles and favicons actually resolve 200 OK from the server.
+    assert_eq!(bytes(get(&app, "/assets/index-abc123.js").await).await, "export const boot = 1;");
+    assert_eq!(bytes(get(&app, "/assets/index-def456.css").await).await, "body { color: #fff; }");
+    assert_eq!(bytes(get(&app, "/favicon.ico").await).await, "ico");
+}
+
 fn make_pcm16_mono_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
     let mut buf = Vec::with_capacity(44 + data_bytes as usize);
