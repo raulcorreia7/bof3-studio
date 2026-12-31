@@ -1,3 +1,13 @@
+# syntax=docker/dockerfile:1
+# Multi-stage single-origin Studio server bundling the public previews UI and
+# public WebAssembly engine shell. Zero retail disc images or private media are bundled.
+
+ARG PREVIEWS_IMAGE=ghcr.io/raulcorreia7/bof3-previews:latest
+ARG ENHANCED_WASM_IMAGE=ghcr.io/raulcorreia7/bof3-enhanced-web:latest
+
+FROM ${PREVIEWS_IMAGE} AS previews
+FROM ${ENHANCED_WASM_IMAGE} AS enhanced-wasm
+
 FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update \
@@ -17,11 +27,22 @@ RUN cargo build --release -p bof3-studio-server --locked \
 
 FROM debian:bookworm-slim AS runtime
 
+LABEL org.opencontainers.image.title="bof3-studio-server" \
+      org.opencontainers.image.description="Single-origin BOF3 Studio server bundling the previews workbench and WebAssembly engine shell" \
+      org.opencontainers.image.source="https://github.com/raulcorreia7/bof3-studio" \
+      org.opencontainers.image.licenses="CC0-1.0"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/bof3-studio-server /usr/local/bin/bof3-studio-server
+COPY --from=previews /public /opt/bof3-studio/previews
+COPY --from=enhanced-wasm /public /opt/bof3-studio/engines/bof3-enhanced
+
+ENV BOF3_BIND="0.0.0.0:8765" \
+    BOF3_PREVIEWS_DIR="/opt/bof3-studio/previews" \
+    BOF3_ENGINES_DIR="/opt/bof3-studio/engines"
 
 USER 10001:10001
 EXPOSE 8765

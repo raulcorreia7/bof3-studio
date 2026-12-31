@@ -471,3 +471,37 @@ async fn plain_http_lan_omits_coop_and_coep_while_loopback_and_https_keep_them()
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "host={host}");
     }
 }
+
+#[tokio::test]
+async fn engine_directory_redirects_and_serves_index_and_health_alias() {
+    let root = tempdir().unwrap();
+    let engine_dir = root.path().join("bof3-enhanced");
+    fs::create_dir(&engine_dir).unwrap();
+    fs::write(engine_dir.join("index.html"), "<!doctype html><title>BOF3</title>").unwrap();
+    fs::write(engine_dir.join("bof3-enhanced.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let app = router(Config { engine_dir: Some(root.path().to_owned()), ..Config::default() }).unwrap();
+
+    let health = send(&app, Request::get("/health").body(Body::empty()).unwrap()).await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes(health).await).unwrap()["ok"], true);
+
+    let redirect = send(&app, Request::get("/engines/bof3-enhanced").body(Body::empty()).unwrap()).await;
+    assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(redirect.headers()[header::LOCATION], "/engines/bof3-enhanced/");
+
+    let redirect_q = send(&app, Request::get("/engines/bof3-enhanced?embed=studio").body(Body::empty()).unwrap()).await;
+    assert_eq!(redirect_q.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(redirect_q.headers()[header::LOCATION], "/engines/bof3-enhanced/?embed=studio");
+
+    let index = send(&app, Request::get("/engines/bof3-enhanced/?embed=studio").body(Body::empty()).unwrap()).await;
+    assert_eq!(index.status(), StatusCode::OK);
+    assert!(index.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/html"));
+    assert_eq!(index.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(bytes(index).await, "<!doctype html><title>BOF3</title>");
+
+    let wasm = send(&app, Request::get("/engines/bof3-enhanced/bof3-enhanced.wasm").body(Body::empty()).unwrap()).await;
+    assert_eq!(wasm.status(), StatusCode::OK);
+    assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(bytes(wasm).await, b"\0asm\x01\0\0\0".as_slice());
+}

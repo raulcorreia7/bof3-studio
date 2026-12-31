@@ -62,11 +62,13 @@ in front of the server (for example `tailscale serve --bg 8765` or a reverse pro
 
 ### Health and static hosting
 
-- `GET /api/v1/health`: returns `{"ok": true, "disc": <bool>, "capture": <bool>}`.
+- `GET /api/v1/health` and `GET /health`: return `{"ok": true, "disc": <bool>, "capture": <bool>}`.
 - `GET /api/v1/engines`: returns `{"engines": ["..."]}` for top-level entries in `--engine-dir`.
-- `GET /engines/{path}`: serves files from `--engine-dir` with MIME detection (including `application/wasm`).
+- `GET /engines/{path}`: serves files from `--engine-dir` with MIME detection (including `application/wasm`). Requesting an engine directory with a trailing slash (`/engines/{name}/`) serves `{name}/index.html`; omitting the trailing slash redirects (`307`) to `/engines/{name}/` while preserving query parameters such as `?embed=studio`.
 - `GET /` and `GET /{path}`: serves `index.html` and static assets from `--previews-dir`.
 - `GET` and `HEAD /bof3-previews/private/{path}`: serves direct files from `--private-dir` with byte-range streaming and `Cache-Control: private, no-store` (no directory listing and excluded from `/api/v1/*`).
+
+Prebuilt container images are published to `ghcr.io/raulcorreia7/bof3-studio-server:latest` with the public previews UI (`/opt/bof3-studio/previews`) and public WebAssembly engine shell (`/opt/bof3-studio/engines/bof3-enhanced`) pre-bundled and zero retail files included.
 
 ### Disc metadata and byte-range streaming
 

@@ -82,6 +82,7 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/capture", post(slices::capture));
 
     Ok(Router::new()
+        .route("/health", get(health))
         .route("/engines/{*path}", get(assets::engine))
         .route("/", get(assets::index))
         .route("/bof3-previews/", get(assets::index))
