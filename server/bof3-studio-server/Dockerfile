@@ -4,9 +4,13 @@
 
 ARG PREVIEWS_IMAGE=ghcr.io/raulcorreia7/bof3-previews:latest
 ARG ENHANCED_WASM_IMAGE=ghcr.io/raulcorreia7/bof3-enhanced-web:latest
+# Optional second WebAssembly engine (e.g. ghcr.io/raulcorreia7/openbof3-web@sha256:...).
+# Defaults to scratch so builds succeed cleanly when openbof3-web is absent.
+ARG OPENBOF3_WASM_IMAGE=scratch
 
 FROM ${PREVIEWS_IMAGE} AS previews
 FROM ${ENHANCED_WASM_IMAGE} AS enhanced-wasm
+FROM ${OPENBOF3_WASM_IMAGE} AS openbof3-wasm
 
 FROM rust:1-slim-bookworm AS builder
 
@@ -36,6 +40,15 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/bof3-studio-server /usr/local/bin/bof3-studio-server
 COPY --from=previews /public /opt/bof3-studio/previews
 COPY --from=enhanced-wasm /public /opt/bof3-studio/engines/bof3-enhanced
+RUN --mount=type=bind,from=openbof3-wasm,source=/,target=/mnt/openbof3 \
+    set -eu; \
+    if [ -f /mnt/openbof3/public/index.html ]; then \
+        mkdir -p /opt/bof3-studio/engines/openbof3; \
+        cp -a /mnt/openbof3/public/. /opt/bof3-studio/engines/openbof3/; \
+    elif [ -f /mnt/openbof3/index.html ]; then \
+        mkdir -p /opt/bof3-studio/engines/openbof3; \
+        cp -a /mnt/openbof3/. /opt/bof3-studio/engines/openbof3/; \
+    fi
 
 ENV BOF3_BIND="0.0.0.0:8765" \
     BOF3_PREVIEWS_DIR="/opt/bof3-studio/previews" \
