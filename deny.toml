@@ -12,7 +12,10 @@ allow = [
     "BSD-3-Clause",
     "Zlib",
     "Unicode-3.0",
+    "ISC",
+    "MPL-2.0",
     "CC0-1.0",
+    "CDLA-Permissive-2.0",
 ]
 
 [licenses.private]
@@ -34,4 +37,7 @@ allow-git = [
 ]
 
 [advisories]
-ignore = []
+ignore = [
+    # full_moon 3.2.0 (Luau AST parser via bof3-studio-core) transitively uses archived proc-macro helper paste 1.0.15 (unmaintained, non-security).
+    "RUSTSEC-2024-0436",
+]

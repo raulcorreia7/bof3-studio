@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
@@ -21,7 +21,7 @@ use crate::{App, Result};
 
 const BLOCK: u64 = 64 * 1024;
 const CACHE_SHARDS: usize = 16;
-const SHARD_CAPACITY: usize = 8;
+pub(crate) const DEFAULT_CACHE_MB: usize = 64;
 
 struct SieveEntry {
     base: u64,
@@ -31,12 +31,14 @@ struct SieveEntry {
 
 struct SieveShard {
     entries: VecDeque<SieveEntry>,
+    capacity: usize,
     hand: Option<usize>,
 }
 
 impl SieveShard {
-    fn new() -> Self {
-        Self { entries: VecDeque::with_capacity(SHARD_CAPACITY), hand: None }
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self { entries: VecDeque::with_capacity(cap.min(64)), capacity: cap, hand: None }
     }
 
     fn get(&self, base: u64) -> Option<Bytes> {
@@ -55,7 +57,7 @@ impl SieveShard {
             entry.visited.store(true, Ordering::Relaxed);
             return;
         }
-        if self.entries.len() >= SHARD_CAPACITY {
+        if self.entries.len() >= self.capacity {
             let len = self.entries.len();
             let mut idx = self.hand.filter(|&i| i < len).unwrap_or(len - 1);
             loop {
@@ -72,12 +74,60 @@ impl SieveShard {
     }
 }
 
+struct InflightSlot {
+    result: Mutex<Option<std::result::Result<Bytes, String>>>,
+    ready: Condvar,
+}
+
+impl InflightSlot {
+    fn new() -> Self {
+        Self { result: Mutex::new(None), ready: Condvar::new() }
+    }
+
+    fn finish(&self, outcome: std::result::Result<Bytes, String>) {
+        if let Ok(mut guard) = self.result.lock() {
+            *guard = Some(outcome);
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self) -> io::Result<Bytes> {
+        let mut guard = self.result.lock().map_err(|_| io::Error::other("inflight lock poisoned"))?;
+        while guard.is_none() {
+            guard = self.ready.wait(guard).map_err(|_| io::Error::other("inflight condvar poisoned"))?;
+        }
+        match guard.as_ref().expect("populated") {
+            Ok(bytes) => Ok(bytes.clone()),
+            Err(msg) => Err(io::Error::other(msg.clone())),
+        }
+    }
+}
+
+struct InflightGuard<'a> {
+    map: &'a Mutex<HashMap<u64, Arc<InflightSlot>>>,
+    base: u64,
+    slot: Arc<InflightSlot>,
+    completed: bool,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.base);
+        }
+        if !self.completed {
+            self.slot.finish(Err("singleflight block read aborted".to_string()));
+        }
+    }
+}
+
 pub(crate) struct Disc {
     pub(crate) len: u64,
     modified: SystemTime,
     tag: ETag,
     file: File,
     shards: [RwLock<SieveShard>; CACHE_SHARDS],
+    inflight: Mutex<HashMap<u64, Arc<InflightSlot>>>,
 }
 
 #[cfg(unix)]
@@ -104,18 +154,26 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
 }
 
 impl Disc {
+    #[allow(dead_code)]
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_cache_mb(path, DEFAULT_CACHE_MB)
+    }
+
+    pub(crate) fn open_with_cache_mb(path: &Path, cache_mb: usize) -> io::Result<Self> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(io::Error::other("expected a nonempty disc image"));
         }
 
+        let total_blocks = (cache_mb.clamp(1, 1024) * 1024 * 1024) / (BLOCK as usize);
+        let shard_cap = (total_blocks / CACHE_SHARDS).max(1);
+
         // A mount owns one immutable file handle. Remounts always invalidate partial responses,
         // even for same-size replacements, without scanning the disc at startup.
         let tag = format!("\"{}\"", Uuid::new_v4()).parse().expect("quoted UUID");
-        let shards = std::array::from_fn(|_| RwLock::new(SieveShard::new()));
-        Ok(Self { len: metadata.len(), modified: metadata.modified()?, tag, file, shards })
+        let shards = std::array::from_fn(|_| RwLock::new(SieveShard::new(shard_cap)));
+        Ok(Self { len: metadata.len(), modified: metadata.modified()?, tag, file, shards, inflight: Mutex::new(HashMap::new()) })
     }
 
     fn verify_unchanged(&self) -> io::Result<()> {
@@ -132,21 +190,53 @@ impl Disc {
         &self.shards[(mixed as usize) & (CACHE_SHARDS - 1)]
     }
 
-    fn read(&self, offset: u64, end: u64) -> io::Result<Bytes> {
+    /// Non-blocking inline SIEVE fast-path: returns a zero-copy `Bytes` slice when cached.
+    fn try_read_cached(&self, offset: u64, end: u64) -> Option<Bytes> {
         let base = offset / BLOCK * BLOCK;
-        let shard = self.shard(base);
-        let cached = shard.read().ok().and_then(|guard| guard.get(base));
-        let block = match cached {
-            Some(data) => data,
-            None => {
-                // Issue positional pread outside every lock so parallel range requests never serialize.
-                let mut data = vec![0; (self.len - base).min(BLOCK) as usize];
-                read_exact_at(&self.file, &mut data, base)?;
-                let data = Bytes::from(data);
-                if let Ok(mut guard) = shard.write() {
-                    guard.insert(base, data.clone());
+        let block = self.shard(base).read().ok().and_then(|guard| guard.get(base))?;
+        Some(block.slice((offset - base) as usize..(end - base).min(BLOCK) as usize))
+    }
+
+    /// Reads a block slice with SIEVE lookup and per-block singleflight coalescing on misses.
+    fn read(&self, offset: u64, end: u64) -> io::Result<Bytes> {
+        if let Some(hit) = self.try_read_cached(offset, end) {
+            return Ok(hit);
+        }
+        let base = offset / BLOCK * BLOCK;
+        let block = {
+            let existing = {
+                let mut map = self.inflight.lock().map_err(|_| io::Error::other("inflight map poisoned"))?;
+                if let Some(slot) = map.get(&base) {
+                    Ok(Arc::clone(slot))
+                } else {
+                    let slot = Arc::new(InflightSlot::new());
+                    map.insert(base, Arc::clone(&slot));
+                    Err(slot)
                 }
-                data
+            };
+            match existing {
+                Ok(waiter) => waiter.wait()?,
+                Err(leader) => {
+                    let mut guard = InflightGuard { map: &self.inflight, base, slot: Arc::clone(&leader), completed: false };
+                    let mut data = vec![0; (self.len - base).min(BLOCK) as usize];
+                    match read_exact_at(&self.file, &mut data, base) {
+                        Ok(()) => {
+                            let bytes = Bytes::from(data);
+                            if let Ok(mut shard) = self.shard(base).write() {
+                                shard.insert(base, bytes.clone());
+                            }
+                            guard.completed = true;
+                            leader.finish(Ok(bytes.clone()));
+                            bytes
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            guard.completed = true;
+                            leader.finish(Err(msg));
+                            return Err(err);
+                        }
+                    }
+                }
             }
         };
         Ok(block.slice((offset - base) as usize..(end - base).min(BLOCK) as usize))
@@ -160,8 +250,19 @@ impl Disc {
                 if offset == end {
                     return Ok::<_, io::Error>(None);
                 }
-                // One blocking task per bounded batch. Each chunk remains a slice of a cache
-                // block and the next batch waits for downstream demand.
+                // Inline SIEVE fast-path: serve cached blocks directly with zero spawn_blocking overhead.
+                let mut cached_chunks = Vec::new();
+                while offset < end && cached_chunks.len() < 8 {
+                    let Some(bytes) = disc.try_read_cached(offset, end) else {
+                        break;
+                    };
+                    offset += bytes.len() as u64;
+                    cached_chunks.push(Ok::<_, io::Error>(bytes));
+                }
+                if !cached_chunks.is_empty() {
+                    return Ok(Some((stream::iter(cached_chunks), offset)));
+                }
+                // Cache miss: issue one bounded blocking batch with per-block singleflight coalescing.
                 tokio::task::spawn_blocking(move || {
                     let mut chunks = Vec::with_capacity(8);
                     while offset < end && chunks.len() < 8 {

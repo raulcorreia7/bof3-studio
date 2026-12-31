@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
 
 use axum::Json;
 use axum::body::Body;
@@ -18,7 +21,7 @@ use zip::{ZipArchive, result::ZipError};
 
 use crate::{App, Result, Server, blocking, component, open, relative, status};
 
-fn archive(name: &str) -> bool {
+pub(crate) fn archive(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("pk4"))
 }
 
@@ -37,13 +40,33 @@ fn listing(root: Option<&Dir>, packs: bool) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Lists only runnable WebAssembly engine directories (subdirectories containing `index.html`),
+/// filtering out bare `.wasm` files and the `latest` alias.
+fn list_runnable_engines(root: Option<&Dir>) -> Result<Vec<String>> {
+    let Some(root) = root else { return Ok(Vec::new()) };
+    let mut names = Vec::new();
+    for entry in root.entries().map_err(status)? {
+        let entry = entry.map_err(status)?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if name == "latest" || component(&name).is_err() {
+            continue;
+        }
+        let kind = entry.file_type().map_err(status)?;
+        if kind.is_dir() && root.open_dir(&name).and_then(|d| d.metadata("index.html")).is_ok_and(|m| m.is_file()) {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
 pub(crate) async fn packs(State(app): State<App>) -> Result<Json<Value>> {
     let packs = blocking(move || listing(app.mods.as_ref(), true)).await?;
     Ok(Json(json!({"packs": packs})))
 }
 
 pub(crate) fn default_engine_name(app: &Server) -> Result<Option<String>> {
-    let names: Vec<String> = listing(app.engines.as_ref(), false)?.into_iter().filter(|name| name != "latest").collect();
+    let names = list_runnable_engines(app.engines.as_ref())?;
     if names.is_empty() {
         return Ok(None);
     }
@@ -60,7 +83,7 @@ pub(crate) fn default_engine_name(app: &Server) -> Result<Option<String>> {
 
 pub(crate) async fn engines(State(app): State<App>) -> Result<Json<Value>> {
     blocking(move || {
-        let names: Vec<String> = listing(app.engines.as_ref(), false)?.into_iter().filter(|name| name != "latest").collect();
+        let names = list_runnable_engines(app.engines.as_ref())?;
         let default = default_engine_name(&app)?;
         let latest = default.as_ref().map(|_| "/engines/latest/");
         let entries: Vec<Value> = names
@@ -90,14 +113,14 @@ pub(crate) struct Compressible;
 // Identifying an open file revision must never require reading the video before a seek.
 fn file_tag(file: &File) -> Result<ETag> {
     let meta = file.metadata().map_err(status)?;
-    let modified = meta.modified().map_err(status)?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let modified = meta.modified().map_err(status)?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     #[cfg(unix)]
     let id = {
         use std::os::unix::fs::MetadataExt;
         format!("{:x}-{:x}-{:x}-{:x}", meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     };
     #[cfg(not(unix))]
-    let id = meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default().as_nanos();
+    let id = meta.created().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).unwrap_or_default().as_nanos();
     Ok(format!(r#""{id}-{modified:x}-{:x}""#, meta.len()).parse().expect("file revision"))
 }
 
@@ -105,6 +128,9 @@ fn file_tag(file: &File) -> Result<ETag> {
 pub(crate) async fn revalidate(request: Request, next: Next) -> Response {
     let condition = request.headers().typed_get::<IfNoneMatch>();
     let mut response = next.run(request).await;
+    if !response.status().is_success() {
+        return response;
+    }
     let headers = response.headers_mut();
     let Some(mut tag) = headers.typed_get::<ETag>() else { return response };
     if let Some(encoding) = headers.get(header::CONTENT_ENCODING) {
@@ -129,8 +155,13 @@ fn static_file(root: Option<&Dir>, path: &str, mut headers: HeaderMap, private: 
         headers.remove(header::RANGE);
     }
     let mut response = serve_file(file, &headers)?;
+    // Never attach ETag, immutable cache headers, or Compressible marker to non-2xx responses (e.g. 416).
+    if !response.status().is_success() {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    }
     let ext = path.rsplit_once('.').map_or("", |(_, suffix)| suffix).to_ascii_lowercase();
-    let immutable = path.starts_with("assets/");
+    let immutable = path.starts_with("assets/") || path.contains("/assets/");
     let cache = if private {
         "private, no-store"
     } else if immutable {
@@ -198,6 +229,70 @@ pub(crate) async fn private_preview(State(app): State<App>, Path(path): Path<Str
 
 type Pack = ZipArchive<BufReader<File>>;
 
+#[derive(Clone, Debug)]
+struct CachedZipEntry {
+    name: String,
+    index: usize,
+    size: u64,
+    stored: bool,
+    data_start: Option<u64>,
+    safe: bool,
+}
+
+struct CachedZip {
+    len: u64,
+    modified_nanos: u128,
+    entries: Vec<CachedZipEntry>,
+    by_name: HashMap<String, usize>,
+}
+
+/// Thread-safe cache of parsed ZIP/PK4 central directories keyed by pack identity.
+/// Eliminates repeated central-directory parsing on `/api/v1/vfs/index` and range reads.
+#[derive(Default)]
+pub(crate) struct ZipIndexCache {
+    packs: RwLock<HashMap<String, Arc<CachedZip>>>,
+}
+
+impl ZipIndexCache {
+    fn get_or_load(&self, cache_key: &str, root: &Dir, name: &str) -> Result<Arc<CachedZip>> {
+        let file = open(root, name)?;
+        let meta = file.metadata().map_err(status)?;
+        let len = meta.len();
+        let modified_nanos = meta.modified().map_err(status)?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+
+        if let Ok(guard) = self.packs.read()
+            && let Some(cached) = guard.get(cache_key)
+            && cached.len == len
+            && cached.modified_nanos == modified_nanos
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let mut zip = ZipArchive::new(BufReader::new(file)).map_err(zip_status)?;
+        let mut entries = Vec::with_capacity(zip.len());
+        let mut by_name = HashMap::with_capacity(zip.len());
+        for index in 0..zip.len() {
+            let item = zip.by_index_raw(index).map_err(zip_status)?;
+            let entry_name = item.name().map_err(zip_status)?.into_owned();
+            let is_file = item.is_file();
+            let enclosed = item.enclosed_name().is_some();
+            let safe = is_file && enclosed && relative(&entry_name).is_ok();
+            let stored = item.compression() == zip::CompressionMethod::Stored;
+            let data_start = if stored && safe { item.data_start() } else { None };
+            let size = item.size();
+            drop(item);
+            let slot = entries.len();
+            by_name.insert(entry_name.clone(), slot);
+            entries.push(CachedZipEntry { name: entry_name, index, size, stored, data_start, safe });
+        }
+        let cached = Arc::new(CachedZip { len, modified_nanos, entries, by_name });
+        if let Ok(mut guard) = self.packs.write() {
+            guard.insert(cache_key.to_owned(), Arc::clone(&cached));
+        }
+        Ok(cached)
+    }
+}
+
 fn open_zip(root: &Dir, name: &str) -> Result<Pack> {
     ZipArchive::new(BufReader::new(open(root, name)?)).map_err(zip_status)
 }
@@ -239,23 +334,22 @@ fn index_directory(root: &Dir, pack: &str, files: &mut Vec<Entry>) -> Result<()>
     Ok(())
 }
 
-fn index_zip(root: &Dir, pack: &str, files: &mut Vec<Entry>) -> Result<()> {
-    let zip = open_zip(root, pack)?;
-    for index in 0..zip.len() {
-        let item = zip.by_index_data(index).map_err(zip_status)?;
-        let name = item.name().map_err(zip_status)?;
-        if item.is_file() && item.enclosed_name().is_some() && relative(&name).is_ok() {
-            files.push(Entry { path: format!("{pack}/{name}"), size: item.size() });
+fn index_zip(cache: &ZipIndexCache, namespace: &str, root: &Dir, pack: &str, files: &mut Vec<Entry>) -> Result<()> {
+    let key = format!("{namespace}:{pack}");
+    let cached = cache.get_or_load(&key, root, pack)?;
+    for item in &cached.entries {
+        if item.safe {
+            files.push(Entry { path: format!("{pack}/{}", item.name), size: item.size });
         }
     }
     Ok(())
 }
 
-fn vfs_source(app: &Server) -> Option<(&Dir, bool)> {
-    app.vfs.as_ref().map(|root| (root, true)).or_else(|| app.mods.as_ref().map(|root| (root, false)))
+fn vfs_source(app: &Server) -> Option<(&'static str, &Dir, bool)> {
+    app.vfs.as_ref().map(|root| ("vfs", root, true)).or_else(|| app.mods.as_ref().map(|root| ("mods", root, false)))
 }
 
-fn index_root(root: &Dir, allow_root_files: bool, files: &mut Vec<Entry>) -> Result<()> {
+fn index_root(cache: &ZipIndexCache, namespace: &str, root: &Dir, allow_root_files: bool, files: &mut Vec<Entry>) -> Result<()> {
     for entry in root.entries().map_err(status)? {
         let entry = entry.map_err(status)?;
         let Ok(name) = entry.file_name().into_string() else { continue };
@@ -267,7 +361,7 @@ fn index_root(root: &Dir, allow_root_files: bool, files: &mut Vec<Entry>) -> Res
             index_directory(root, &name, files)?;
         } else if kind.is_file() {
             if archive(&name) {
-                index_zip(root, &name, files)?;
+                index_zip(cache, namespace, root, &name, files)?;
             } else if allow_root_files {
                 files.push(Entry { path: name, size: entry.metadata().map_err(status)?.len() });
             }
@@ -284,8 +378,8 @@ pub(crate) struct Index {
 pub(crate) async fn index_files(State(app): State<App>) -> Result<Json<Index>> {
     blocking(move || {
         let mut files = Vec::new();
-        if let Some((root, allow_root_files)) = vfs_source(&app) {
-            index_root(root, allow_root_files, &mut files)?;
+        if let Some((ns, root, allow_root_files)) = vfs_source(&app) {
+            index_root(&app.zip_cache, ns, root, allow_root_files, &mut files)?;
         }
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Json(Index { files }))
@@ -301,7 +395,7 @@ fn serve_file(mut file: File, headers: &HeaderMap) -> Result<Response> {
     })
 }
 
-fn serve_pack_entry(root: &Dir, pack: &str, path: &str, headers: &HeaderMap) -> Result<Response> {
+fn serve_pack_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, pack: &str, path: &str, headers: &HeaderMap) -> Result<Response> {
     component(pack)?;
     relative(path)?;
     let kind = root.symlink_metadata(pack).map_err(status)?.file_type();
@@ -316,19 +410,36 @@ fn serve_pack_entry(root: &Dir, pack: &str, path: &str, headers: &HeaderMap) -> 
         return Err(StatusCode::NOT_FOUND);
     }
 
-    let mut zip = open_zip(root, pack)?;
-    let index = zip.index_for_name(path).ok_or(StatusCode::NOT_FOUND)?;
-    let entry = zip.by_index(index).map_err(zip_status)?;
-    if !entry.is_file() || entry.enclosed_name().is_none() || entry.name().map_err(zip_status)? != path {
+    let key = format!("{namespace}:{pack}");
+    let cached = cache.get_or_load(&key, root, pack)?;
+    let Some(&slot) = cached.by_name.get(path) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let entry = &cached.entries[slot];
+    if !entry.safe || entry.name != path {
         return Err(StatusCode::FORBIDDEN);
     }
-    let size = entry.size();
-    let stored = entry.compression() == zip::CompressionMethod::Stored;
-    drop(entry);
+    let size = entry.size;
+    // Fast-path for Stored ZIP entries: direct positional seek with zero central-directory re-parse.
+    if entry.stored
+        && let Some(data_start) = entry.data_start
+    {
+        let mut file = open(root, pack)?;
+        return transfer(headers, size, move |offset, len| {
+            let start = data_start.checked_add(offset).ok_or(StatusCode::RANGE_NOT_SATISFIABLE)?;
+            file.seek(SeekFrom::Start(start)).map_err(status)?;
+            let reader = tokio::fs::File::from_std(file).take(len);
+            Ok(Body::from_stream(ReaderStream::with_capacity(reader, 65536)))
+        });
+    }
+
+    let index = entry.index;
+    let stored = entry.stored;
+    let zip = open_zip(root, pack)?;
     transfer(headers, size, move |offset, len| Ok(stream_entry(zip, index, stored, offset, len)))
 }
 
-fn serve_entry(root: &Dir, allow_root_files: bool, path: &str, headers: &HeaderMap) -> Result<Response> {
+fn serve_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, allow_root_files: bool, path: &str, headers: &HeaderMap) -> Result<Response> {
     relative(path)?;
     let Some((head, tail)) = path.split_once('/') else {
         if !allow_root_files {
@@ -343,7 +454,7 @@ fn serve_entry(root: &Dir, allow_root_files: bool, path: &str, headers: &HeaderM
         }
         return serve_file(open(root, path)?, headers);
     };
-    serve_pack_entry(root, head, tail, headers)
+    serve_pack_entry(cache, namespace, root, head, tail, headers)
 }
 
 pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
@@ -351,7 +462,7 @@ pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(Stri
     relative(&path)?;
     blocking(move || {
         let root = app.mods.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        serve_pack_entry(root, &pack, &path, &headers)
+        serve_pack_entry(&app.zip_cache, "mods", root, &pack, &path, &headers)
     })
     .await
 }
@@ -359,8 +470,8 @@ pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(Stri
 pub(crate) async fn vfs_entry(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
     relative(&path)?;
     blocking(move || {
-        let (root, allow_root_files) = vfs_source(&app).ok_or(StatusCode::NOT_FOUND)?;
-        serve_entry(root, allow_root_files, &path, &headers)
+        let (ns, root, allow_root_files) = vfs_source(&app).ok_or(StatusCode::NOT_FOUND)?;
+        serve_entry(&app.zip_cache, ns, root, allow_root_files, &path, &headers)
     })
     .await
 }

@@ -1,26 +1,27 @@
 services:
   bof3-studio-server:
-    container_name: bof3-studio-server
     build:
       context: .
       dockerfile: server/bof3-studio-server/Dockerfile
     restart: unless-stopped
     init: true
-    user: "${BOF3_UID:-1000}:${BOF3_GID:-1000}"
+    user: "${BOF3_UID:-10001}:${BOF3_GID:-10001}"
     ports:
       - "${BOF3_PORT:-8765}:8765"
     environment:
       BOF3_BIND: "0.0.0.0:8765"
-      BOF3_DISC: "/data/disc/track1.bin"
-      BOF3_CUE: "/data/disc/disc.cue"
-      BOF3_SERIAL: "${BOF3_DISC_SERIAL:-SLUS-00422}"
-      BOF3_PREVIEWS_DIR: "/data/previews"
-      BOF3_PRIVATE_DIR: "/data/private"
+      BOF3_DATA_DIR: "/data"
+      BOF3_DEFAULT_ENGINE: "${BOF3_DEFAULT_ENGINE:-bof3-enhanced}"
+      BOF3_CACHE_MB: "${BOF3_CACHE_MB:-64}"
+      BOF3_READ_ONLY: "${BOF3_READ_ONLY:-false}"
+      BOF3_PUBLIC_URL: "${BOF3_PUBLIC_URL:-}"
+      BOF3_SITE_NAME: "${BOF3_SITE_NAME:-BOF3 Studio & Previews}"
+      BOF3_CORS_ORIGINS: "${BOF3_CORS_ORIGINS:-}"
+      BOF3_COOP_COEP: "${BOF3_COOP_COEP:-auto}"
+      BOF3_AUTH_TOKEN: "${BOF3_AUTH_TOKEN:-}"
+      BOF3_MOD_CATALOG_URL: "${BOF3_MOD_CATALOG_URL:-}"
     volumes:
-      - "${BOF3_DISC_PATH}:/data/disc/track1.bin:ro"
-      - "${BOF3_CUE_PATH}:/data/disc/disc.cue:ro"
-      - "${BOF3_PREVIEWS_DIR}:/data/previews:ro"
-      - "${BOF3_PRIVATE_DIR}:/data/private:ro"
+      - "${BOF3_DATA_DIR:-./data}:/data"
     develop:
       watch:
         - action: rebuild
