@@ -246,6 +246,7 @@ struct ServerHealth {
     #[serde(flatten)]
     base: HealthResponse,
     slices: bool,
+    mods: bool,
 }
 
 async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
@@ -258,6 +259,7 @@ async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
     Ok(Json(ServerHealth {
         base: HealthResponse { ok: true, disc: app.disc.is_some(), capture: app.config.engine_bin.is_some(), studio: app.studio.is_some(), default_engine, engine_url },
         slices: app.slices.is_some(),
+        mods: app.mods.is_some(),
     }))
 }
 
