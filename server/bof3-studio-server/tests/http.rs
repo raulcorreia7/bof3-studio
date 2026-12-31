@@ -339,11 +339,14 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     fs::create_dir(&engines).unwrap();
     fs::write(engines.join("engine.wasm"), b"wasm").unwrap();
     let app = router(Config { previews_dir: Some(root.path().to_owned()), engine_dir: Some(engines), ..Config::default() }).unwrap();
-    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false}));
+    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"default_engine":"engine.wasm","engine_url":"/engines/latest/"}));
     assert_eq!(get(&app, DISC).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(get(&app, "/api/v1/disc/info").await.status(), StatusCode::NOT_FOUND);
     assert_eq!(bytes(get(&app, "/").await).await, "preview");
-    assert_eq!(json_body(&app, "/api/v1/engines").await, json!({"engines":["engine.wasm"]}));
+    assert_eq!(
+        json_body(&app, "/api/v1/engines").await,
+        json!({"engines":["engine.wasm"],"default":"engine.wasm","latest":"/engines/latest/","entries":[{"id":"engine.wasm","label":"engine.wasm","url":"/engines/engine.wasm/","latest":true}]})
+    );
     let wasm = get(&app, "/engines/engine.wasm").await;
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, "wasm");
@@ -504,4 +507,41 @@ async fn engine_directory_redirects_and_serves_index_and_health_alias() {
     assert_eq!(wasm.status(), StatusCode::OK);
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, b"\0asm\x01\0\0\0".as_slice());
+
+    let health_v1 = send(&app, Request::get("/api/v1/health").body(Body::empty()).unwrap()).await;
+    assert_eq!(health_v1.status(), StatusCode::OK);
+    let health_json: serde_json::Value = serde_json::from_slice(&bytes(health_v1).await).unwrap();
+    assert_eq!(health_json["default_engine"], "bof3-enhanced");
+    assert_eq!(health_json["engine_url"], "/engines/latest/");
+
+    let engines_res = send(&app, Request::get("/api/v1/engines").body(Body::empty()).unwrap()).await;
+    assert_eq!(engines_res.status(), StatusCode::OK);
+    let engines_json: serde_json::Value = serde_json::from_slice(&bytes(engines_res).await).unwrap();
+    assert_eq!(engines_json["engines"], json!(["bof3-enhanced"]));
+    assert_eq!(engines_json["default"], "bof3-enhanced");
+    assert_eq!(engines_json["latest"], "/engines/latest/");
+    assert_eq!(engines_json["entries"][0]["latest"], true);
+
+    let latest_redirect = send(&app, Request::get("/engines/latest?embed=studio").body(Body::empty()).unwrap()).await;
+    assert_eq!(latest_redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(latest_redirect.headers()[header::LOCATION], "/engines/latest/?embed=studio");
+
+    let latest_index = send(&app, Request::get("/engines/latest/?embed=studio").body(Body::empty()).unwrap()).await;
+    assert_eq!(latest_index.status(), StatusCode::OK);
+    assert_eq!(latest_index.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(latest_index.headers()["cross-origin-embedder-policy"], "require-corp");
+    assert_eq!(bytes(latest_index).await, "<!doctype html><title>BOF3</title>");
+
+    let latest_wasm = send(&app, Request::get("/engines/latest/bof3-enhanced.wasm").body(Body::empty()).unwrap()).await;
+    assert_eq!(latest_wasm.status(), StatusCode::OK);
+    assert_eq!(latest_wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(bytes(latest_wasm).await, b"\0asm\x01\0\0\0".as_slice());
+
+    let alt_dir = root.path().join("openbof3");
+    fs::create_dir(&alt_dir).unwrap();
+    fs::write(alt_dir.join("index.html"), "<!doctype html><title>OpenBOF3</title>").unwrap();
+    let custom_app = router(Config { engine_dir: Some(root.path().to_owned()), default_engine: Some("openbof3".to_owned()), ..Config::default() }).unwrap();
+    let custom_latest = send(&custom_app, Request::get("/engines/latest/").body(Body::empty()).unwrap()).await;
+    assert_eq!(custom_latest.status(), StatusCode::OK);
+    assert_eq!(bytes(custom_latest).await, "<!doctype html><title>OpenBOF3</title>");
 }

@@ -32,6 +32,7 @@ pub struct Config {
     pub previews_dir: Option<PathBuf>,
     pub private_dir: Option<PathBuf>,
     pub engine_dir: Option<PathBuf>,
+    pub default_engine: Option<String>,
     pub engine_bin: Option<PathBuf>,
 }
 
@@ -102,8 +103,20 @@ pub fn router(config: Config) -> io::Result<Router> {
         .with_state(Arc::new(app)))
 }
 
-async fn health(State(app): State<App>) -> Json<Value> {
-    Json(json!({"ok": true, "disc": app.disc.is_some(), "capture": app.config.engine_bin.is_some()}))
+async fn health(State(app): State<App>) -> Result<Json<Value>> {
+    let default_engine = blocking({
+        let app = Arc::clone(&app);
+        move || assets::default_engine_name(&app)
+    })
+    .await?;
+    let engine_url = default_engine.as_ref().map(|_| "/engines/latest/");
+    Ok(Json(json!({
+        "ok": true,
+        "disc": app.disc.is_some(),
+        "capture": app.config.engine_bin.is_some(),
+        "default_engine": default_engine,
+        "engine_url": engine_url,
+    })))
 }
 
 fn is_trustworthy_origin(request: &Request) -> bool {

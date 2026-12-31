@@ -42,9 +42,46 @@ pub(crate) async fn packs(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(json!({"packs": packs})))
 }
 
+pub(crate) fn default_engine_name(app: &Server) -> Result<Option<String>> {
+    let names: Vec<String> = listing(app.engines.as_ref(), false)?.into_iter().filter(|name| name != "latest").collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    if let Some(configured) = app.config.default_engine.as_deref()
+        && names.iter().any(|name| name == configured)
+    {
+        return Ok(Some(configured.to_owned()));
+    }
+    if names.iter().any(|name| name == "bof3-enhanced") {
+        return Ok(Some("bof3-enhanced".to_owned()));
+    }
+    Ok(names.into_iter().next())
+}
+
 pub(crate) async fn engines(State(app): State<App>) -> Result<Json<Value>> {
-    let engines = blocking(move || listing(app.engines.as_ref(), false)).await?;
-    Ok(Json(json!({"engines": engines})))
+    blocking(move || {
+        let names: Vec<String> = listing(app.engines.as_ref(), false)?.into_iter().filter(|name| name != "latest").collect();
+        let default = default_engine_name(&app)?;
+        let latest = default.as_ref().map(|_| "/engines/latest/");
+        let entries: Vec<Value> = names
+            .iter()
+            .map(|name| {
+                json!({
+                    "id": name,
+                    "label": name,
+                    "url": format!("/engines/{name}/"),
+                    "latest": default.as_deref() == Some(name.as_str()),
+                })
+            })
+            .collect();
+        Ok(Json(json!({
+            "engines": names,
+            "default": default,
+            "latest": latest,
+            "entries": entries,
+        })))
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -122,7 +159,13 @@ pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, uri
     blocking(move || {
         let root = app.engines.as_ref().ok_or(StatusCode::NOT_FOUND)?;
         relative(&trimmed)?;
-        let meta = root.metadata(&trimmed).map_err(status)?;
+        let fs_path = if (trimmed == "latest" || trimmed.starts_with("latest/")) && root.metadata("latest").is_err() {
+            let default = default_engine_name(&app)?.ok_or(StatusCode::NOT_FOUND)?;
+            if trimmed == "latest" { default } else { format!("{default}/{}", &trimmed["latest/".len()..]) }
+        } else {
+            trimmed.clone()
+        };
+        let meta = root.metadata(&fs_path).map_err(status)?;
         if meta.is_dir() {
             if !has_trailing_slash {
                 let mut location = format!("/engines/{trimmed}/");
@@ -133,10 +176,10 @@ pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, uri
                 let value = HeaderValue::from_str(&location).map_err(|_| StatusCode::BAD_REQUEST)?;
                 return Ok((StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, value)]).into_response());
             }
-            let index_path = format!("{trimmed}/index.html");
+            let index_path = format!("{fs_path}/index.html");
             return static_file(Some(root), &index_path, headers, false);
         }
-        static_file(Some(root), &trimmed, headers, false)
+        static_file(Some(root), &fs_path, headers, false)
     })
     .await
 }
