@@ -3,27 +3,21 @@
 **BOF3 projects:** [Decompilation](https://github.com/raulcorreia7/bof3-decomp) · [Classic](https://github.com/raulcorreia7/bof3-classic) · [Enhanced](https://github.com/raulcorreia7/bof3-enhanced) · [Downloads](https://github.com/raulcorreia7/bof3-downloads)
 [Tools](https://github.com/raulcorreia7/bof3-tools) · [Player](https://github.com/raulcorreia7/bof3-player) · [Studio](https://github.com/raulcorreia7/bof3-studio) · [Mod packs](https://github.com/raulcorreia7/bof3-modpacks) · [Mod releases](https://github.com/raulcorreia7/bof3-mods) · [OpenBOF](https://github.com/raulcorreia7/openbof3) · [Wiki](https://github.com/raulcorreia7/bof3-wiki) · [Status](https://github.com/raulcorreia7/bof3-status)
 
-Studio builds `bof3-edit`, the desktop editor for *Breath of Fire III* game data, using the
-pinned BOF3 Tools revision. It reads an extracted disc and writes your edits and rebuilt archives
-to a separate project folder. [Tools source](https://github.com/raulcorreia7/bof3-tools) · [License](LICENSE) · [Notice](NOTICE)
+Studio builds `bof3-studio-server`, the unified single-origin Rust Axum server for *Breath of
+Fire III* previews, WASM engine streaming, disc/VFS range serving, and headless Studio authoring
+(`/api/v1/studio/*`, backed by `bof3-studio-core` from
+[BOF3 Tools](https://github.com/raulcorreia7/bof3-tools)). [License](LICENSE) · [Notice](NOTICE)
 
-## Modders
-
-```sh
-cargo build --locked --bin bof3-edit
-cargo run --locked --bin bof3-edit -- /path/to/extracted-disc /path/to/project
-```
-
-The extracted disc directory contains `BIN/`. Launch it with the same `bof3-edit` command and an
-existing project directory. Game data stays outside Git. To extract a disc, use `bof3 disc extract`
-from [BOF3 Tools](https://github.com/raulcorreia7/bof3-tools).
-
-## Local preview server
+## Local unified server
 
 ```sh
 cargo run --locked -p bof3-studio-server -- --previews-dir previews --engine-dir engines \
-  --slices-dir slices --mods-dir mods --vfs-dir vfs --disc image.bin
+  --workspace workspace --slices-dir slices --mods-dir mods --vfs-dir vfs --disc image.bin
 ```
+
+For standalone CLI workflows and the optional native desktop window (`bof3-edit`), build from
+[BOF3 Tools](https://github.com/raulcorreia7/bof3-tools). Game data stays outside Git. To extract
+a disc, use `bof3 disc extract` from [BOF3 Tools](https://github.com/raulcorreia7/bof3-tools).
 
 All inputs are optional. The server defaults to `127.0.0.1:8080` and has no authentication.
 Keep the inputs private, use trusted preview and engine code, and serve remote clients over
@@ -78,23 +72,17 @@ Only one capture runs at a time, with a 60-second timeout.
 
 ## Developers
 
-The `bof3-studio` crate lives in `gui/bof3-studio`, with its earlier history under
-`gui/rebof3-editor`. The shared crates pin the Tools and Player revisions in `Cargo.toml`.
+`bof3-studio-server` lives in `server/bof3-studio-server` and depends on headless
+`bof3-studio-core` pinned to an exact `bof3-tools` commit in `Cargo.toml`. The legacy standalone
+GPUI copy previously under `gui/bof3-studio` has been retired in favor of the unified Axum +
+Svelte 5 Studio stack (optional `--features gpui` remains available in `bof3-tools`).
 
-`make check` runs formatting, Clippy, dependency and layer checks, and the existing editor tests.
-With no retail inputs, data-dependent tests report skips. To require them, set `BOF3_DISC_DIR` to
-the extracted disc and `BOF3_DISC_IMAGE` to its CUE file, then run `make check-retail`.
-
-### Alternative build
-
-[BOF3 Tools](https://github.com/raulcorreia7/bof3-tools) also builds `bof3-edit` from its own
-`gui/bof3-studio` copy (`make build` links it into `bin/`) and ships it in its release archives.
-Keep a copy of the project directory before switching binaries.
+`make check` runs formatting, Clippy, dependency and layer checks, and the full HTTP/WebSocket
+integration test suite.
 
 ## Requirements
 
-Use the Rust toolchain in `rust-toolchain.toml`. On Linux, GPUI needs a display and a Vulkan driver.
-[Tools desktop requirements](https://github.com/raulcorreia7/bof3-tools#requirements)
+Use the Rust toolchain in `rust-toolchain.toml`. No Vulkan or desktop display server is required.
 
 ## Provenance
 

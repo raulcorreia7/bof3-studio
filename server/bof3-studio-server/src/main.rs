@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         println!(
-            "bof3-studio-server [--bind 127.0.0.1:8080] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE]"
+            "bof3-studio-server [--bind 127.0.0.1:8080] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR]"
         );
         return Ok(());
     }
@@ -57,6 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine_dir: option(&mut args, "--engine-dir", "BOF3_ENGINES_DIR")?,
         default_engine: option(&mut args, "--default-engine", "BOF3_DEFAULT_ENGINE")?,
         engine_bin: args.opt_value_from_str("--engine-bin")?,
+        workspace_dir: option(&mut args, "--workspace", "BOF3_WORKSPACE_DIR")?,
+        disc_dir: option(&mut args, "--disc-dir", "BOF3_DISC_DIR")?,
     };
     if !args.finish().is_empty() {
         return Err("unexpected argument, see --help".into());

@@ -1,17 +1,17 @@
 # Agent guide
 
-`bof3-studio` is a two-crate Rust workspace (edition 2024, MSRV 1.100) containing the desktop GPUI
-asset editor and the HTTP streaming and preview server. Read [README.md](README.md) and
-[CONTRIBUTING.md](CONTRIBUTING.md) first.
+`bof3-studio` is a single-crate Rust workspace (edition 2024, MSRV 1.100) containing the unified
+Axum HTTP/WebSocket streaming, preview, and Studio authoring server. Read [README.md](README.md)
+and [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ## Workspace scope
 
-- `gui/bof3-studio` (binary `bof3-edit`): desktop GPUI editor for extracted BOF3 discs; writes
-  edits to a separate project folder and leaves the disc read-only.
-- `server/bof3-studio-server`: Rust HTTP streaming and preview server exposing `/api/v1/health`,
+- `server/bof3-studio-server`: Rust Axum HTTP/WebSocket server exposing `/api/v1/health`,
+  `/api/v1/capabilities`, `/api/v1/studio/*` (including `/api/v1/studio/engine/ws` binary `B3FR`
+  frames and `/api/v1/studio/engine/events` SSE via `bof3-studio-core`),
   `/api/v1/disc/{info,range,bin}`, `/api/v1/vfs/{index,file}`, `/api/v1/engines`,
-  `/api/v1/mods/{list,pack/path}`, `/api/v1/slices/{id}/{manifest,state}`, `/api/v1/capture`, and
-  the isolated `/bof3-previews/private/{*path}` route. See
+  `/engines/latest/`, `/api/v1/mods/{list,pack/path}`, `/api/v1/slices/{id}/{manifest,state}`,
+  `/api/v1/capture`, and the isolated `/bof3-previews/private/{*path}` route. See
   [server/bof3-studio-server/README.md](server/bof3-studio-server/README.md).
 
 ## Docker, LAN, and Tailscale rules

@@ -14,6 +14,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bof3_studio_core::api::{StudioState, routes as studio_routes};
+use bof3_studio_core::http::studio_api_router;
+use bof3_studio_core::workspace::Workspace;
 use cap_std::fs::Dir;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -34,6 +37,8 @@ pub struct Config {
     pub engine_dir: Option<PathBuf>,
     pub default_engine: Option<String>,
     pub engine_bin: Option<PathBuf>,
+    pub workspace_dir: Option<PathBuf>,
+    pub disc_dir: Option<PathBuf>,
 }
 
 struct Server {
@@ -45,6 +50,7 @@ struct Server {
     previews: Option<Dir>,
     private: Option<Dir>,
     engines: Option<Dir>,
+    studio: Option<Arc<StudioState>>,
     capture: Semaphore,
 }
 
@@ -53,6 +59,13 @@ type Result<T> = std::result::Result<T, StatusCode>;
 
 pub fn router(config: Config) -> io::Result<Router> {
     let directory = |path: &Path| Dir::open_ambient_dir(path, cap_std::ambient_authority());
+    let studio = match config.workspace_dir.as_deref() {
+        Some(dir) => {
+            let ws = Workspace::open_or_create(dir).map_err(io::Error::other)?;
+            Some(Arc::new(StudioState::from_workspace_with_options(ws, String::new(), None, config.disc_dir.clone(), config.previews_dir.clone())))
+        }
+        None => None,
+    };
     let app = Server {
         disc: config.disc.as_deref().map(disc::Disc::open).transpose()?.map(Arc::new),
         slices: config.slices_dir.as_deref().map(directory).transpose()?,
@@ -61,16 +74,19 @@ pub fn router(config: Config) -> io::Result<Router> {
         previews: config.previews_dir.as_deref().map(directory).transpose()?,
         private: config.private_dir.as_deref().map(directory).transpose()?,
         engines: config.engine_dir.as_deref().map(directory).transpose()?,
+        studio: studio.clone(),
         capture: Semaphore::new(1),
         config,
     };
+    let app_arc = Arc::new(app);
 
     // Content-Range describes the original asset bytes. Only entire VFS bodies negotiate coding.
     let compression = CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, _: &axum::http::Extensions| status == StatusCode::OK);
     let vfs = Router::new().route("/vfs/index", get(assets::index_files)).route("/vfs/file/{*path}", get(assets::vfs_entry)).route("/vfs/{*path}", get(assets::vfs_entry)).layer(compression);
 
-    let api = Router::new()
+    let mut api = Router::new()
         .route("/health", get(health))
+        .route("/capabilities", get(capabilities))
         .route("/disc/info", get(disc::info))
         .route("/disc/range", get(disc::range))
         .route("/disc/bin", get(disc::range))
@@ -80,7 +96,12 @@ pub fn router(config: Config) -> io::Result<Router> {
         .route("/mods/list", get(assets::packs))
         .route("/mods/{pack}/{*path}", get(assets::asset))
         .route("/engines", get(assets::engines))
-        .route("/capture", post(slices::capture));
+        .route("/capture", post(slices::capture))
+        .with_state(Arc::clone(&app_arc));
+
+    if let Some(studio_state) = studio {
+        api = api.nest("/studio", studio_api_router(studio_state));
+    }
 
     Ok(Router::new()
         .route("/health", get(health))
@@ -98,9 +119,9 @@ pub fn router(config: Config) -> io::Result<Router> {
                 .compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, ext: &axum::http::Extensions| status == StatusCode::OK && ext.get::<assets::Compressible>().is_some()),
         )
         .layer(middleware::from_fn(assets::revalidate))
+        .with_state(app_arc)
         .nest("/api/v1", api)
-        .layer(middleware::from_fn(isolate))
-        .with_state(Arc::new(app)))
+        .layer(middleware::from_fn(isolate)))
 }
 
 async fn health(State(app): State<App>) -> Result<Json<Value>> {
@@ -114,9 +135,31 @@ async fn health(State(app): State<App>) -> Result<Json<Value>> {
         "ok": true,
         "disc": app.disc.is_some(),
         "capture": app.config.engine_bin.is_some(),
+        "studio": app.studio.is_some(),
         "default_engine": default_engine,
         "engine_url": engine_url,
     })))
+}
+
+async fn capabilities(State(app): State<App>) -> Json<Value> {
+    if let Some(studio) = app.studio.as_deref() {
+        let mut payload = studio_routes::capabilities_payload(studio);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("disc_attached".into(), json!(app.disc.is_some() || app.config.disc_dir.is_some()));
+            obj.insert("static_ui".into(), json!(app.previews.is_some()));
+        }
+        Json(payload)
+    } else {
+        Json(json!({
+            "schema": 1,
+            "studio": false,
+            "workspaces": [],
+            "disc_attached": app.disc.is_some(),
+            "static_ui": app.previews.is_some(),
+            "binary_ws": false,
+            "sse_events": false
+        }))
+    }
 }
 
 fn is_trustworthy_origin(request: &Request) -> bool {
