@@ -92,8 +92,8 @@ unified Axum HTTP/WebSocket streaming, preview, and Studio authoring server. Rea
   `cargo build --release --locked` (`cargo test --release` for release behavior). Retail tests
   skip without `BOF3_DISC_DIR` or `BOF3_DISC_IMAGE`; `make check-retail` fails on skips.
 - Shift left with `ripwire --quality-delta`; prefer consolidated PRs over micro-PRs, allow
-  max-speed hotfixes only for urgent production failures with immediate follow-up tests, and route
-  visual, rendering, UI/UX, and adversarial QA to Astra GPT-6.3-Astra.
+  max-speed hotfixes only for urgent production failures with immediate follow-up tests, and use
+  independent visual and adversarial QA for visual, rendering, UI/UX, and adversarial checks.
 - Author commits and PRs naturally as the repository owner with concrete evidence (commands,
   pass/skip/fail counts, sanitizer or benchmark results), zero AI co-author trailers, zero em/en
   dashes, zero spaced double-hyphens, and never amend or force-push shared history. Keep public
