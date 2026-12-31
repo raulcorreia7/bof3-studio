@@ -336,21 +336,24 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     fs::create_dir(&assets_dir).unwrap();
     fs::write(assets_dir.join("app-abc123.js"), b"console.log(1);").unwrap();
     let engines = root.path().join("build");
-    fs::create_dir(&engines).unwrap();
+    fs::create_dir_all(engines.join("bof3-enhanced/assets")).unwrap();
     fs::write(engines.join("engine.wasm"), b"wasm").unwrap();
+    fs::write(engines.join("bof3-enhanced/index.html"), b"<!doctype html><title>Engine</title>").unwrap();
+    fs::write(engines.join("bof3-enhanced/assets/app-abc123.js"), b"export const v = 1;").unwrap();
     let app = router(Config { previews_dir: Some(root.path().to_owned()), engine_dir: Some(engines), ..Config::default() }).unwrap();
-    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"studio":false,"default_engine":"engine.wasm","engine_url":"/engines/latest/"}));
+    assert_eq!(json_body(&app, "/api/v1/health").await, json!({"ok":true,"disc":false,"capture":false,"studio":false,"default_engine":"bof3-enhanced","engine_url":"/engines/latest/"}));
     assert_eq!(get(&app, DISC).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(get(&app, "/api/v1/disc/info").await.status(), StatusCode::NOT_FOUND);
     assert_eq!(bytes(get(&app, "/").await).await, "preview");
+    // Bare engine.wasm must be excluded from runnable engine directory listing.
     assert_eq!(
         json_body(&app, "/api/v1/engines").await,
-        json!({"engines":["engine.wasm"],"default":"engine.wasm","latest":"/engines/latest/","entries":[{"id":"engine.wasm","label":"engine.wasm","url":"/engines/engine.wasm/","latest":true}]})
+        json!({"engines":["bof3-enhanced"],"default":"bof3-enhanced","latest":"/engines/latest/","entries":[{"id":"bof3-enhanced","label":"bof3-enhanced","url":"/engines/bof3-enhanced/","latest":true}]})
     );
     let wasm = get(&app, "/engines/engine.wasm").await;
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, "wasm");
-    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", "/bof3-previews/assets/app-abc123.js"] {
+    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", "/bof3-previews/assets/app-abc123.js", "/engines/bof3-enhanced/assets/app-abc123.js"] {
         let response = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
         assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
         assert_eq!(response.headers()[header::VARY], "accept-encoding");
@@ -581,4 +584,190 @@ async fn unified_studio_api_capabilities_and_authoring_routes_mount_cleanly() {
     assert_eq!(sim_resp.status(), StatusCode::OK);
     let sim_json: Value = serde_json::from_slice(&bytes(sim_resp).await).unwrap();
     assert!(sim_json.to_string().contains("Overdrive"));
+}
+
+#[tokio::test]
+async fn static_416_disables_caching_and_api_responses_carry_no_store() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("clip.mp4"), b"0123456789").unwrap();
+    let app = router(Config { previews_dir: Some(root.path().to_owned()), ..Config::default() }).unwrap();
+
+    let bad_range = send(&app, Request::get("/clip.mp4").header(header::RANGE, "bytes=999-1000").header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
+    assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(bad_range.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!bad_range.headers().contains_key(header::ETAG), "416 must not carry ETag");
+    assert!(!bad_range.headers().contains_key(header::CONTENT_ENCODING), "416 must not be compressed");
+
+    let health = get(&app, "/api/v1/health").await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(health.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn read_only_csrf_cors_and_bearer_auth_guard_mutating_routes() {
+    let root = tempdir().unwrap();
+    let ws = root.path().join("ws");
+    let mods = root.path().join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(mods.join("catalog.toml"), "schema = 1\nversion = 1\n\n[[packs]]\nid = \"bof3.enhanced_modern\"\nname = \"Modern\"\n").unwrap();
+
+    // 1) Read-only mode blocks all mutating API routes with 403 while keeping GET 200.
+    let ro_app = router(Config { workspace_dir: Some(ws.clone()), mods_dir: Some(mods.clone()), read_only: true, ..Config::default() }).unwrap();
+    assert_eq!(get(&ro_app, "/api/v1/studio/stats").await.status(), StatusCode::OK);
+    assert_eq!(get(&ro_app, "/api/v1/mods/catalog").await.status(), StatusCode::OK);
+    for (uri, body) in [
+        ("/api/v1/studio/history/undo", ""),
+        ("/api/v1/capture", r#"{"id":"scene"}"#),
+        ("/api/v1/mods/state", r#"{"schema":1,"load_order":[],"entries":[]}"#),
+        ("/api/v1/mods/install", r#"{"id":"bof3.enhanced_modern","enabled":true}"#),
+    ] {
+        let req = Request::post(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).unwrap();
+        assert_eq!(send(&ro_app, req).await.status(), StatusCode::FORBIDDEN, "read-only must block POST {uri}");
+    }
+
+    // 2) CSRF checks block cross-site Origin, Sec-Fetch-Site: cross-site, and form Content-Type.
+    let csrf_app = router(Config { workspace_dir: Some(ws.clone()), cors_origins: vec!["https://allowed.example".to_owned()], ..Config::default() }).unwrap();
+    let cross_origin = Request::post("/api/v1/studio/save/demo").header(header::HOST, "localhost:8765").header(header::ORIGIN, "https://evil.example").body(Body::empty()).unwrap();
+    assert_eq!(send(&csrf_app, cross_origin).await.status(), StatusCode::FORBIDDEN);
+
+    let cross_site = Request::post("/api/v1/studio/save/demo").header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap();
+    assert_eq!(send(&csrf_app, cross_site).await.status(), StatusCode::FORBIDDEN);
+
+    let form_post = Request::post("/api/v1/studio/save/demo").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from("a=1")).unwrap();
+    assert_eq!(send(&csrf_app, form_post).await.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let preflight = send(&csrf_app, Request::options("/api/v1/studio/stats").header(header::ORIGIN, "https://allowed.example").body(Body::empty()).unwrap()).await;
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://allowed.example");
+
+    let allowed_origin = Request::post("/api/v1/studio/save/demo").header(header::ORIGIN, "https://allowed.example").header(header::CONTENT_TYPE, "application/json").body(Body::empty()).unwrap();
+    assert_eq!(send(&csrf_app, allowed_origin).await.status(), StatusCode::OK);
+
+    // 3) Bearer auth token enforces 401 without token and 200 with exact token.
+    let auth_app = router(Config { workspace_dir: Some(ws), auth_token: Some("secret-token-42".into()), ..Config::default() }).unwrap();
+    assert_eq!(send(&auth_app, Request::post("/api/v1/studio/save/demo").body(Body::empty()).unwrap()).await.status(), StatusCode::UNAUTHORIZED);
+    let authed = Request::post("/api/v1/studio/save/demo").header(header::AUTHORIZATION, "Bearer secret-token-42").body(Body::empty()).unwrap();
+    assert_eq!(send(&auth_app, authed).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn data_dir_auto_discovers_subdirectories_and_mod_store_round_trips() {
+    let root = tempdir().unwrap();
+    let data = root.path();
+    fs::create_dir_all(data.join("disc")).unwrap();
+    fs::create_dir_all(data.join("mods/enhanced_modern")).unwrap();
+    fs::create_dir_all(data.join("slices/demo")).unwrap();
+    fs::create_dir_all(data.join("vfs")).unwrap();
+    fs::create_dir_all(data.join("projects")).unwrap();
+    fs::create_dir_all(data.join("private/tok1")).unwrap();
+
+    fs::write(data.join("disc/game.bin"), vec![0xABu8; 4096]).unwrap();
+    fs::write(data.join("disc/game.cue"), "FILE \"game.bin\" BINARY\n").unwrap();
+    fs::write(data.join("slices/demo/manifest.json"), "{}").unwrap();
+    fs::write(data.join("vfs/readme.txt"), b"hello-vfs").unwrap();
+    fs::write(data.join("private/tok1/proof.png"), b"png").unwrap();
+    fs::write(
+        data.join("mods/catalog.toml"),
+        "schema = 1\nversion = 1\n\n[[packs]]\nid = \"bof3.enhanced_modern\"\nname = \"Enhanced Modern\"\ndescription = \"Modern rules\"\nversion = \"1.0.0\"\ncategory = \"gameplay\"\nurl = \"enhanced_modern\"\n",
+    )
+    .unwrap();
+
+    let app = router(Config { data_dir: Some(data.to_owned()), cache_mb: Some(8), ..Config::default() }).unwrap();
+    let health = json_body(&app, "/api/v1/health").await;
+    assert_eq!(health["disc"], true);
+    assert_eq!(health["studio"], true);
+    assert_eq!(bytes(get(&app, "/api/v1/vfs/readme.txt").await).await, "hello-vfs");
+    assert_eq!(bytes(get(&app, "/bof3-previews/private/tok1/proof.png").await).await, "png");
+    assert_eq!(json_body(&app, "/api/v1/slices/demo/manifest").await["id"], "demo");
+
+    // Mod Store schema-1 catalog + install + persistent mod_state.toml round-trip.
+    let catalog = json_body(&app, "/api/v1/mods/catalog").await;
+    assert_eq!(catalog["schema"], 1);
+    assert_eq!(catalog["packs"][0]["id"], "bof3.enhanced_modern");
+    assert_eq!(catalog["packs"][0]["installed"], true);
+    assert_eq!(catalog["packs"][0]["enabled"], false);
+
+    let install_req = Request::post("/api/v1/mods/install").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"id":"bof3.enhanced_modern","enabled":true}"#)).unwrap();
+    let install_resp = send(&app, install_req).await;
+    assert_eq!(install_resp.status(), StatusCode::OK);
+
+    let state = json_body(&app, "/api/v1/mods/state").await;
+    assert_eq!(state["schema"], 1);
+    assert_eq!(state["load_order"], json!(["bof3.enhanced_modern"]));
+    assert_eq!(state["entries"][0]["enabled"], true);
+    assert!(data.join("mods/mod_state.toml").is_file());
+
+    let catalog_after = json_body(&app, "/api/v1/mods/catalog").await;
+    assert_eq!(catalog_after["packs"][0]["enabled"], true);
+}
+
+#[tokio::test]
+async fn dynamic_og_meta_injects_escaped_tags_for_preview_studio_and_play_routes() {
+    let root = tempdir().unwrap();
+    let previews = root.path();
+    fs::create_dir_all(previews.join("previews/hero-track")).unwrap();
+    fs::create_dir_all(previews.join("og")).unwrap();
+    fs::write(previews.join("index.html"), "<!doctype html><html><head><title>Default</title></head><body>app</body></html>").unwrap();
+    fs::write(previews.join("og/index.webp"), b"webp-index").unwrap();
+    fs::write(
+        previews.join("previews/catalog.json"),
+        json!({
+            "schema": 1,
+            "tracks": [{
+                "id": "hero-track",
+                "title": "Hero <Lighting> & \"Shadows\"",
+                "summary": "Before/after proof with <script>alert(1)</script> safety.",
+                "manifest": "hero-track/manifest.json"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        previews.join("previews/hero-track/manifest.json"),
+        json!({
+            "schema": 1,
+            "entries": [{
+                "id": "entry-1",
+                "poster": "../shorts/hero-poster.webp"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app =
+        router(Config { previews_dir: Some(previews.to_owned()), public_url: Some("https://previews.bof3.example".into()), site_name: Some("BOF3 Preview Hub".into()), ..Config::default() }).unwrap();
+
+    for uri in ["/p/hero-track", "/p/hero-track/"] {
+        let resp = get(&app, uri).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8(bytes(resp).await.to_vec()).unwrap();
+        assert!(html.contains("Hero &lt;Lighting&gt; &amp; &quot;Shadows&quot; | BOF3 Preview Hub"), "escaped title missing: {html}");
+        assert!(!html.contains("<script>alert(1)</script>"), "raw XSS payload leaked into OG meta");
+        assert!(html.contains("https://previews.bof3.example/previews/shorts/hero-poster.webp"), "normalized og:image missing: {html}");
+        assert!(html.contains("https://previews.bof3.example/p/hero-track/"), "canonical og:url missing: {html}");
+        assert!(html.contains(r#"<meta name="bof3-base" content="../../" />"#), "depth-2 bof3-base missing: {html}");
+    }
+
+    // When og/<slug>.webp exists, it takes priority over manifest entry poster (1:1 with Pages).
+    fs::write(previews.join("og/hero-track.webp"), b"webp-hero").unwrap();
+    let with_og = String::from_utf8(bytes(get(&app, "/p/hero-track/").await).await.to_vec()).unwrap();
+    assert!(with_og.contains("https://previews.bof3.example/og/hero-track.webp"), "pre-rendered og/<slug>.webp must take priority: {with_og}");
+
+    let studio_root = String::from_utf8(bytes(get(&app, "/studio/").await).await.to_vec()).unwrap();
+    assert!(studio_root.contains(r#"<meta name="bof3-base" content="../" />"#));
+    assert!(studio_root.contains("https://previews.bof3.example/og/index.webp"));
+
+    let studio_html = String::from_utf8(bytes(get(&app, "/studio/lighting/").await).await.to_vec()).unwrap();
+    assert!(studio_html.contains("lighting Studio | BOF3 Preview Hub"));
+    assert!(studio_html.contains("https://previews.bof3.example/studio/lighting/"));
+    assert!(studio_html.contains(r#"<meta name="bof3-base" content="../../" />"#));
+    assert!(studio_html.contains("https://previews.bof3.example/og/index.webp"));
+
+    let play_html = String::from_utf8(bytes(get(&app, "/play/").await).await.to_vec()).unwrap();
+    assert!(play_html.contains("Play in Browser | BOF3 Preview Hub"));
+    assert!(play_html.contains("https://previews.bof3.example/play/"));
+    assert!(play_html.contains(r#"<meta name="bof3-base" content="../" />"#));
+    assert!(play_html.contains("https://previews.bof3.example/og/index.webp"));
 }

@@ -11,7 +11,7 @@ FROM ${ENHANCED_WASM_IMAGE} AS enhanced-wasm
 FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates cmake git pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -27,7 +27,7 @@ FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="bof3-studio-server" \
       org.opencontainers.image.description="Single-origin BOF3 Studio server bundling the previews workbench and WebAssembly engine shell" \
       org.opencontainers.image.source="https://github.com/raulcorreia7/bof3-studio" \
-      org.opencontainers.image.licenses="CC0-1.0"
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
