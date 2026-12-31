@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cap_std::fs::Dir;
@@ -115,8 +115,30 @@ pub(crate) async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
-pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
-    blocking(move || static_file(app.engines.as_ref(), &path, headers, false)).await
+pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, uri: Uri, headers: HeaderMap) -> Result<Response> {
+    let has_trailing_slash = path.ends_with('/');
+    let trimmed = path.trim_end_matches('/').to_owned();
+    let query = uri.query().map(str::to_owned);
+    blocking(move || {
+        let root = app.engines.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+        relative(&trimmed)?;
+        let meta = root.metadata(&trimmed).map_err(status)?;
+        if meta.is_dir() {
+            if !has_trailing_slash {
+                let mut location = format!("/engines/{trimmed}/");
+                if let Some(q) = query.as_deref().filter(|q| !q.is_empty()) {
+                    location.push('?');
+                    location.push_str(q);
+                }
+                let value = HeaderValue::from_str(&location).map_err(|_| StatusCode::BAD_REQUEST)?;
+                return Ok((StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, value)]).into_response());
+            }
+            let index_path = format!("{trimmed}/index.html");
+            return static_file(Some(root), &index_path, headers, false);
+        }
+        static_file(Some(root), &trimmed, headers, false)
+    })
+    .await
 }
 
 pub(crate) async fn index(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
