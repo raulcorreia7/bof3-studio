@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Native Rust Axum provider for 4-tier remaster pipelines (`--remaster-work` / `--remaster-out`).
 //!
 //! Serves confined tier files via `cap-std`, pure-Rust `symphonia` waveform peaks with per-key
@@ -803,36 +804,47 @@ async fn peaks(State(state): State<RemasterApp>, AxumPath((tier, rel)): AxumPath
     Ok(Json(data.clone()))
 }
 
-fn decode_peaks_symphonia(file: File, ext: Option<&str>, buckets: usize) -> Result<PeakData> {
+struct OpenedTrack {
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    track_id: u32,
+    sample_rate: f64,
+    n_frames: Option<u64>,
+}
+
+fn open_symphonia_track(file: File, ext: Option<&str>) -> Result<OpenedTrack> {
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(e) = ext {
         hint.with_extension(e);
     }
     let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
-    let mut format = probed.format;
+    let format = probed.format;
     let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
     let track_id = track.id;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100) as f64;
-    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+    let n_frames = track.codec_params.n_frames;
+    let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+    Ok(OpenedTrack { format, decoder, track_id, sample_rate, n_frames })
+}
 
-    let mut mono: Vec<f32> = Vec::new();
+fn decode_mono_samples(track: &mut OpenedTrack) -> Vec<f32> {
+    let mut mono = track.n_frames.and_then(|n| usize::try_from(n).ok()).map_or_else(Vec::new, Vec::with_capacity);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-
     loop {
-        let packet = match format.next_packet() {
+        let packet = match track.format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(SymphoniaError::ResetRequired) => {
-                decoder.reset();
+                track.decoder.reset();
                 continue;
             }
             Err(_) => break,
         };
-        if packet.track_id() != track_id {
+        if packet.track_id() != track.track_id {
             continue;
         }
-        let decoded = match decoder.decode(&packet) {
+        let decoded = match track.decoder.decode(&packet) {
             Ok(buf) => buf,
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => break,
@@ -850,15 +862,15 @@ fn decode_peaks_symphonia(file: File, ext: Option<&str>, buckets: usize) -> Resu
             mono.extend_from_slice(&interleaved[..frames]);
         } else {
             let inv = 1.0 / channels as f32;
-            for frame in interleaved[..frames * channels].chunks_exact(channels) {
-                let sum: f32 = frame.iter().copied().sum();
-                mono.push(sum * inv);
-            }
+            mono.extend(interleaved[..frames * channels].chunks_exact(channels).map(|frame| frame.iter().copied().sum::<f32>() * inv));
         }
     }
+    mono
+}
 
+fn downsample_peaks(mono: &[f32], sample_rate: f64, buckets: usize) -> PeakData {
     if mono.is_empty() {
-        return Ok(PeakData { peaks: Vec::new(), duration: 0.0 });
+        return PeakData { peaks: Vec::new(), duration: 0.0 };
     }
     let duration = mono.len() as f64 / sample_rate.max(1.0);
     let count = buckets.min(mono.len());
@@ -866,66 +878,64 @@ fn decode_peaks_symphonia(file: File, ext: Option<&str>, buckets: usize) -> Resu
     let rem = mono.len() % count;
     let mut peaks = Vec::with_capacity(count);
     let mut offset = 0usize;
+    let r4 = |v: f32| (f64::from(v) * 10_000.0).round() / 10_000.0;
     for i in 0..count {
         let len = base + usize::from(i < rem);
         let slice = &mono[offset..offset + len];
         offset += len;
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &s in slice {
-            if s < lo {
-                lo = s;
-            }
-            if s > hi {
-                hi = s;
-            }
-        }
-        let r4 = |v: f32| (f64::from(v) * 10_000.0).round() / 10_000.0;
+        let (lo, hi) = slice.iter().copied().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)));
         peaks.push([r4(lo), r4(hi)]);
     }
-    Ok(PeakData { peaks, duration })
+    PeakData { peaks, duration }
+}
+
+fn decode_peaks_symphonia(file: File, ext: Option<&str>, buckets: usize) -> Result<PeakData> {
+    let mut track = open_symphonia_track(file, ext)?;
+    let mono = decode_mono_samples(&mut track);
+    Ok(downsample_peaks(&mono, track.sample_rate, buckets))
+}
+
+fn ensure_asset_exists(state: &RemasterState, id: &str) -> Result<()> {
+    let (_, assets_map) = state.refresh_index()?;
+    if !assets_map.contains_key(id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
+enum AssetExistence {
+    Optional,
+    Required,
+}
+
+async fn run_override_op<T, F>(state: RemasterApp, id: String, existence: AssetExistence, key: &'static str, op: F) -> Result<Json<Value>>
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce(&RemasterState, &str) -> Result<T> + Send + 'static,
+{
+    blocking(move || {
+        if matches!(existence, AssetExistence::Required) {
+            ensure_asset_exists(&state, &id)?;
+        }
+        let value = op(&state, &id)?;
+        Ok(Json(json!({ "asset": id, key: value })))
+    })
+    .await
 }
 
 async fn get_override(State(state): State<RemasterApp>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>> {
-    blocking(move || {
-        let doc = state.read_override(&id)?;
-        Ok(Json(json!({ "asset": id, "override": doc })))
-    })
-    .await
+    run_override_op(state, id, AssetExistence::Optional, "override", |st, id| st.read_override(id)).await
 }
 
 async fn post_override(State(state): State<RemasterApp>, AxumPath(id): AxumPath<String>, Json(doc): Json<Value>) -> Result<Json<Value>> {
-    blocking(move || {
-        let (_, assets_map) = state.refresh_index()?;
-        if !assets_map.contains_key(&id) {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let saved = state.write_override(&id, doc)?;
-        Ok(Json(json!({ "asset": id, "override": saved })))
-    })
-    .await
+    run_override_op(state, id, AssetExistence::Required, "override", move |st, id| st.write_override(id, doc)).await
 }
 
 async fn post_import(State(state): State<RemasterApp>, AxumPath(id): AxumPath<String>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>> {
     let filename = headers.get("x-filename").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).ok_or(StatusCode::BAD_REQUEST)?.to_owned();
-    blocking(move || {
-        let (_, assets_map) = state.refresh_index()?;
-        if !assets_map.contains_key(&id) {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let saved = state.import_override_file(&id, &filename, &body)?;
-        Ok(Json(json!({ "asset": id, "override": saved })))
-    })
-    .await
+    run_override_op(state, id, AssetExistence::Required, "override", move |st, id| st.import_override_file(id, &filename, &body)).await
 }
 
 async fn post_revert(State(state): State<RemasterApp>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>> {
-    blocking(move || {
-        let (_, assets_map) = state.refresh_index()?;
-        if !assets_map.contains_key(&id) {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let reverted = state.revert_override(&id)?;
-        Ok(Json(json!({ "asset": id, "reverted": reverted })))
-    })
-    .await
+    run_override_op(state, id, AssetExistence::Required, "reverted", |st, id| st.revert_override(id)).await
 }

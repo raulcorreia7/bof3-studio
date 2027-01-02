@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Studio-only OpenBOF3 all-states preview catalog, state dispatcher, and engine switcher.
 //!
 //! Mounted exclusively on the authenticated Studio router (`/api/v1/studio/engine/*`) and
@@ -6,7 +7,7 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use bof3_studio_core::engine_host::{ENGINE_STATE_DOMAINS, EngineHost, EngineHostKind, PlayMode};
+use bof3_studio_core::engine_host::{ENGINE_STATE_DOMAINS, EngineHost, Kind as EngineHostKind, PlayMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

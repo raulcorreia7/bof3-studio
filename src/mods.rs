@@ -1,7 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Schema-1 Mod Store endpoints (`/api/v1/mods/{catalog,state,install}`) aligned with
 //! `catalog.toml` + `mod_state.toml` and `bof3-studio-schema`.
 
-use std::io::Read;
 use std::path::Path;
 
 use axum::Json;
@@ -11,17 +11,10 @@ use bof3_studio_schema::{ModCatalogDoc, ModCatalogPack, ModInstallRequest, ModSt
 use cap_std::fs::Dir;
 use serde_json::{Value, json};
 
-use crate::{App, Result, assets, blocking, component, open, status};
-
-fn read_text(root: &Dir, name: &str) -> Option<String> {
-    let mut file = open(root, name).ok()?;
-    let mut out = String::new();
-    file.read_to_string(&mut out).ok()?;
-    Some(out)
-}
+use crate::{App, Result, assets, blocking, component, status};
 
 fn load_mod_state(root: &Dir) -> ModStateDoc {
-    let Some(raw) = read_text(root, "mod_state.toml") else {
+    let Some(raw) = crate::read_text(root, "mod_state.toml") else {
         return ModStateDoc::default();
     };
     toml::from_str::<ModStateDoc>(&raw).unwrap_or_default()
@@ -64,9 +57,9 @@ fn pack_installed(root: &Dir, pack: &ModCatalogPack) -> bool {
 }
 
 fn load_catalog_doc(root: &Dir) -> Result<ModCatalogDoc> {
-    let mut doc = if let Some(raw) = read_text(root, "catalog.toml") {
+    let mut doc = if let Some(raw) = crate::read_text(root, "catalog.toml") {
         toml::from_str::<ModCatalogDoc>(&raw).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?
-    } else if let Some(raw) = read_text(root, "catalog.json") {
+    } else if let Some(raw) = crate::read_text(root, "catalog.json") {
         serde_json::from_str::<ModCatalogDoc>(&raw).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?
     } else {
         let mut packs = Vec::new();
@@ -103,24 +96,26 @@ fn load_catalog_doc(root: &Dir) -> Result<ModCatalogDoc> {
     Ok(doc)
 }
 
-pub(crate) async fn catalog(State(app): State<App>) -> Result<Json<ModCatalogDoc>> {
+async fn read_mods_doc<T, F>(app: App, fallback: T, load: F) -> Result<Json<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&Dir) -> Result<T> + Send + 'static,
+{
     blocking(move || {
         let Some(root) = app.mods.as_ref() else {
-            return Ok(Json(ModCatalogDoc { schema: 1, version: 1, packs: Vec::new() }));
+            return Ok(Json(fallback));
         };
-        Ok(Json(load_catalog_doc(root)?))
+        Ok(Json(load(root)?))
     })
     .await
 }
 
+pub(crate) async fn catalog(State(app): State<App>) -> Result<Json<ModCatalogDoc>> {
+    read_mods_doc(app, ModCatalogDoc { schema: 1, version: 1, packs: Vec::new() }, load_catalog_doc).await
+}
+
 pub(crate) async fn get_state(State(app): State<App>) -> Result<Json<ModStateDoc>> {
-    blocking(move || {
-        let Some(root) = app.mods.as_ref() else {
-            return Ok(Json(ModStateDoc::default()));
-        };
-        Ok(Json(load_mod_state(root)))
-    })
-    .await
+    read_mods_doc(app, ModStateDoc::default(), |root| Ok(load_mod_state(root))).await
 }
 
 pub(crate) async fn set_state(State(app): State<App>, Json(next_state): Json<ModStateDoc>) -> Result<Json<ModStateDoc>> {

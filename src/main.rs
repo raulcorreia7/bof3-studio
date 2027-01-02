@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use std::net::SocketAddr;
 
 use axum::serve::ListenerExt;
@@ -71,9 +72,12 @@ fn native_editor(args: &mut Arguments, bind: SocketAddr, allow_remote: bool, aut
     }
 }
 
-fn validate_binds(bind: SocketAddr, public_bind: Option<SocketAddr>) -> Result<(), String> {
-    if public_bind.is_some_and(|addr| addr == bind && addr.port() != 0) {
-        return Err("--public-bind must differ from --bind".into());
+fn validate_binds(bind: SocketAddr, public_bind: Option<SocketAddr>) -> Result<(), bof3_studio_server::error::Bind> {
+    if let Some(addr) = public_bind
+        && addr == bind
+        && addr.port() != 0
+    {
+        return Err(bof3_studio_server::error::Bind::Collision { addr });
     }
     Ok(())
 }
@@ -106,7 +110,7 @@ fn validate_binds_rejects_colliding_ports() {
     assert_eq!(validate_binds(studio, None), Ok(()));
     assert_eq!(validate_binds(studio, Some(public)), Ok(()));
     assert_eq!(validate_binds(ephemeral, Some(ephemeral)), Ok(()));
-    assert_eq!(validate_binds(studio, Some(studio)), Err("--public-bind must differ from --bind".into()));
+    assert_eq!(validate_binds(studio, Some(studio)), Err(bof3_studio_server::error::Bind::Collision { addr: studio }));
 }
 
 #[test]

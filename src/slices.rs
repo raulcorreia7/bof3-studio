@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Seek};

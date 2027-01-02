@@ -53,10 +53,7 @@ jobs:
         if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libvulkan-dev mold
+          sudo apt-get install -y --no-install-recommends mold
       - name: Configure fast linker
         run: |
           fast_ld=""
