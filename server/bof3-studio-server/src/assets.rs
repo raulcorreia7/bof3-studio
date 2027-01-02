@@ -172,8 +172,12 @@ pub(crate) fn static_file(root: Option<&Dir>, path: &str, mut headers: HeaderMap
     let out = response.headers_mut();
     out.typed_insert(tag);
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-    out.insert(header::CONTENT_TYPE, HeaderValue::from_str(mime_guess::from_path(path).first_or_octet_stream().as_ref()).unwrap());
-    if !range && matches!(ext.as_str(), "html" | "js" | "css" | "json" | "svg" | "wasm") {
+    let content_type = match ext.as_str() {
+        "wgsl" => HeaderValue::from_static("text/wgsl; charset=utf-8"),
+        _ => HeaderValue::from_str(mime_guess::from_path(path).first_or_octet_stream().as_ref()).unwrap(),
+    };
+    out.insert(header::CONTENT_TYPE, content_type);
+    if !range && matches!(ext.as_str(), "html" | "js" | "css" | "json" | "svg" | "wasm" | "wgsl") {
         response.extensions_mut().insert(Compressible);
     }
     Ok(response)

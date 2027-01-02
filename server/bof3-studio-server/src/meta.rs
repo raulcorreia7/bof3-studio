@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{App, Result, blocking, component, open};
 
-const DEFAULT_SITE_NAME: &str = "BOF3 Studio & Previews";
+const DEFAULT_SITE_NAME: &str = "BOF3 Studio";
 
 struct PageMeta {
     title: String,
@@ -494,7 +494,7 @@ pub(crate) async fn studio_root(State(app): State<App>, headers: HeaderMap) -> R
         let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
         let image_path = if file_exists(previews, "og/studio.webp") { Some("/og/studio.webp".to_owned()) } else { fallback_og_index(previews) };
         let meta = PageMeta {
-            title: format!("Studio Workbench | {site_name}"),
+            title: format!("Workbench | {site_name}"),
             description: "Unified browser Studio for Breath of Fire III assets, mods, shaders, and live WebAssembly runtime.".to_owned(),
             canonical_path: "/studio/".to_owned(),
             bof3_base: "../",
@@ -517,7 +517,7 @@ pub(crate) async fn studio_tab(State(app): State<App>, Path(tab): Path<String>, 
             fallback_og_index(previews)
         };
         let meta = PageMeta {
-            title: format!("{tab} Studio | {site_name}"),
+            title: if tab == "engine" { format!("Fields & scripts | {site_name}") } else { format!("{tab} Studio | {site_name}") },
             description: format!("Authoring workspace for {tab} in {site_name}."),
             canonical_path: format!("/studio/{tab}/"),
             bof3_base: "../../",

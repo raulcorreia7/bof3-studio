@@ -8,6 +8,16 @@ Fire III* previews, WASM engine streaming, disc/VFS range serving, and headless 
 (`/api/v1/studio/*`, backed by `bof3-studio-core` from
 [BOF3 Tools](https://github.com/raulcorreia7/bof3-tools)). [License](LICENSE) · [Notice](NOTICE)
 
+## Compare and edit
+
+BOF3 Studio uses one web application for comparison, field editing and scripts. Build the
+[Studio web interface](https://github.com/raulcorreia7/bof3-previews) and pass its `dist/`
+directory to `--previews-dir`. Existing comparison links stay at `/p/<slug>/`. The same
+application opens the field editor at `/studio/engine/` when a native game is connected.
+Follow [local native authoring](server/bof3-studio-server/README.md#local-native-authoring)
+to connect an editor SDK, your game module and your disc. Static hosting and read-only
+deployments still support comparison without access to the editor.
+
 ## Local unified server
 
 ```sh

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::serve::ListenerExt;
-use bof3_studio_server::{Config, CoopCoepMode, router};
+use bof3_studio_server::{Config, CoopCoepMode, EditorSource, NativeEditor, router};
 use pico_args::Arguments;
 use tokio::net::TcpListener;
 
@@ -39,6 +39,46 @@ fn csv_option(args: &mut Arguments, flag: &'static str, variable: &str) -> Resul
     Ok(raw.map(|s| s.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()).unwrap_or_default())
 }
 
+fn native_editor(args: &mut Arguments, bind: SocketAddr) -> Result<Option<NativeEditor>, Box<dyn std::error::Error>> {
+    let library = args.opt_value_from_str("--editor-host")?;
+    let game_module = args.opt_value_from_str("--game-module")?;
+    let mut packs = args.values_from_str("--editor-pack")?;
+    let source = match (packs.len(), args.opt_value_from_str("--editor-disc")?) {
+        (0, None) => None,
+        (1, None) => packs.pop().map(EditorSource::Pack),
+        (0, Some(disc)) => Some(EditorSource::Disc(disc)),
+        (_, Some(disc)) => Some(EditorSource::Preview { disc, packs }),
+        (_, None) => return Err("multiple --editor-pack paths require --editor-disc".into()),
+    };
+    match (library, game_module, source) {
+        (None, None, None) => Ok(None),
+        (Some(library), Some(game_module), source) if bind.ip().is_loopback() => Ok(Some(NativeEditor { library, game_module, source })),
+        (Some(_), Some(_), _) => Err("native authoring requires a loopback --bind address".into()),
+        _ => Err("provide both --editor-host LIBRARY and --game-module MODULE for native authoring".into()),
+    }
+}
+
+#[test]
+fn native_authoring_requires_explicit_local_flags() {
+    let parse = |ip: [u8; 4], flags: &[&str]| {
+        let mut args = Arguments::from_vec(flags.iter().map(Into::into).collect());
+        native_editor(&mut args, (ip, 8080).into())
+    };
+    let loopback = [127, 0, 0, 1];
+    let host = ["--editor-host", "libhost", "--game-module", "game"];
+    assert!(parse(loopback, &[]).unwrap().is_none());
+    let editor = parse(loopback, &host).unwrap().unwrap();
+    assert_eq!(editor.library, std::path::Path::new("libhost"));
+    assert_eq!(editor.game_module, std::path::Path::new("game"));
+    assert!(editor.source.is_none());
+    assert!(parse([0; 4], &host).is_err());
+    assert!(parse(loopback, &["--editor-disc", "source"]).is_err());
+    let mounted = parse(loopback, &[&host[..], &["--editor-disc", "source", "--editor-pack", "pack"]].concat()).unwrap().unwrap();
+    assert!(matches!(mounted.source, Some(EditorSource::Preview {disc, packs}) if disc == std::path::Path::new("source") && packs == [std::path::Path::new("pack")]));
+    let preview = parse(loopback, &[&host[..], &["--editor-disc", "game data"]].concat()).unwrap().unwrap();
+    assert!(matches!(preview.source, Some(EditorSource::Disc(disc)) if disc == std::path::Path::new("game data")));
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -60,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "bof3-studio-server [--bind 127.0.0.1:8080] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--remaster-work DIR] [--remaster-out DIR] [--modpacks-dir DIR] [--public-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--mod-catalog-url URL]"
         );
+        println!("Native authoring (Unix, --features editor-ffi): --workspace DIR --editor-host LIBRARY --game-module MODULE [--editor-disc SOURCE] [--editor-pack DIR_OR_ZIP]... Loopback only.");
         return Ok(());
     }
 
@@ -79,6 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine_dir: option(&mut args, "--engine-dir", "BOF3_ENGINES_DIR")?,
         default_engine: option(&mut args, "--default-engine", "BOF3_DEFAULT_ENGINE")?,
         engine_bin: option(&mut args, "--engine-bin", "BOF3_ENGINE_BIN")?,
+        native_editor: native_editor(&mut args, bind)?,
         workspace_dir: option(&mut args, "--workspace", "BOF3_WORKSPACE_DIR")?,
         disc_dir: option(&mut args, "--disc-dir", "BOF3_DISC_DIR")?,
         public_url: option(&mut args, "--public-url", "BOF3_PUBLIC_URL")?,

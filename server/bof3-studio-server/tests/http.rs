@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use bof3_studio_server::{Config, router};
+use bof3_studio_server::{Config, NativeEditor, router};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tower::ServiceExt;
@@ -341,6 +341,7 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     fs::create_dir_all(engines.join("bof3-enhanced/assets")).unwrap();
     fs::write(engines.join("engine.wasm"), b"wasm").unwrap();
     fs::write(engines.join("bof3-enhanced/index.html"), b"<!doctype html><title>Engine</title>").unwrap();
+    fs::write(engines.join("bof3-enhanced/present.frag.wgsl"), b"@fragment fn main() {}").unwrap();
     fs::write(engines.join("bof3-enhanced/assets/app-abc123.js"), b"export const v = 1;").unwrap();
     let app = router(Config { previews_dir: Some(root.path().to_owned()), engine_dir: Some(engines), ..Config::default() }).unwrap();
     assert_eq!(
@@ -362,7 +363,9 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let wasm = get(&app, "/engines/engine.wasm").await;
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, "wasm");
-    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", "/bof3-previews/assets/app-abc123.js", "/engines/bof3-enhanced/assets/app-abc123.js"] {
+    let shader = "/engines/latest/present.frag.wgsl";
+    assert_eq!(get(&app, shader).await.headers()[header::CONTENT_TYPE], "text/wgsl; charset=utf-8");
+    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", shader, "/bof3-previews/assets/app-abc123.js", "/engines/bof3-enhanced/assets/app-abc123.js"] {
         let response = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
         assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
         assert_eq!(response.headers()[header::VARY], "accept-encoding");
@@ -626,6 +629,7 @@ async fn read_only_csrf_cors_and_bearer_auth_guard_mutating_routes() {
     assert_eq!(get(&ro_app, "/api/v1/mods/catalog").await.status(), StatusCode::OK);
     for (uri, body) in [
         ("/api/v1/studio/history/undo", ""),
+        ("/api/v1/studio/engine/field", "{}"),
         ("/api/v1/capture", r#"{"id":"scene"}"#),
         ("/api/v1/mods/state", r#"{"schema":1,"load_order":[],"entries":[]}"#),
         ("/api/v1/mods/install", r#"{"id":"bof3.enhanced_modern","enabled":true}"#),
@@ -1127,6 +1131,49 @@ fn write_test_pk4(path: &std::path::Path, entries: &[(&str, &[u8])]) -> (u64, St
 }
 
 #[tokio::test]
+async fn field_mod_requires_explicit_script_opt_in() {
+    let app = router(Config::default()).unwrap();
+    let title = r#"Mine "West" / test"#;
+    let patch = json!({"schema":1,"area":7,"edits":[
+        {"id":2,"vertex":5,"local":[1.25,2.0,-0.5]},
+        {"id":2,"x":1.0,"y":0.0,"z":2.0,"yaw":90.0,"scale":1.25},
+        {"x":3,"z":4,"y":-0.125}
+    ]});
+    let payload = json!({"title":title,"patch":patch});
+    let request = |body: &Value| Request::post("/api/v1/studio/engine/field/mod").header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+    let response = send(&app, request(&payload)).await;
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+    let disposition = response.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().to_owned();
+    let archive = bytes(response).await;
+    assert_eq!(archive, bytes(send(&app, request(&payload)).await).await);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
+    assert_eq!(zip.len(), 2);
+    let manifest = std::io::read_to_string(zip.by_name("pack.toml").unwrap()).unwrap();
+    let pack = &toml::from_str::<toml::Table>(&manifest).unwrap()["pack"];
+    assert_eq!(pack["title"].as_str(), Some(title));
+    assert_eq!(pack["kind"].as_str(), Some("mod"));
+    assert!(pack["id"].as_str().unwrap().starts_with("studio.area_007_mine_"));
+    assert_eq!(disposition, format!(r#"attachment; filename="{}.zip""#, pack["id"].as_str().unwrap()));
+    assert_eq!(serde_json::from_reader::<_, Value>(zip.by_name("field/edits.json").unwrap()).unwrap(), patch);
+    let mut scripted = payload.clone();
+    let source = "--!strict\nreturn {}\n";
+    scripted["control_script"] = json!(source);
+    let archive = bytes(send(&app, request(&scripted)).await).await;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
+    assert_eq!(zip.len(), 3);
+    assert_eq!(std::io::read_to_string(zip.by_name("scripts/control.luau").unwrap()).unwrap(), source);
+    scripted["control_script"] = json!(" ");
+    assert_eq!(send(&app, request(&scripted)).await.status(), StatusCode::BAD_REQUEST);
+    for invalid in [json!({"id":2,"vertex":5,"local":[129,0,0]}), json!({"x":3,"z":4,"y":0.1}), json!({"x":3,"z":4,"y":0,"script":"run()"})] {
+        let mut modified = payload.clone();
+        modified["patch"]["edits"][0] = invalid;
+        assert!(send(&app, request(&modified)).await.status().is_client_error());
+    }
+    let readonly = router(Config { read_only: true, ..Config::default() }).unwrap();
+    assert_eq!(send(&readonly, request(&payload)).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn modpacks_preview_zip_mix_subset_and_guards() {
     let root = tempdir().unwrap();
     let mp = root.path();
@@ -1349,49 +1396,71 @@ async fn multi_engine_serves_bof3_enhanced_and_openbof3_side_by_side() {
     assert_eq!(bytes(get(&solo_app, "/engines/latest/").await).await, "<!doctype html><title>Solo OpenBOF3</title>");
 }
 
+#[test]
+fn invalid_native_editor_does_not_create_workspace_or_fall_back() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let editor = || NativeEditor { library: dir.path().join("missing-host"), game_module: dir.path().join("missing-module"), source: None };
+    let err = router(Config { native_editor: Some(editor()), ..Config::default() }).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(router(Config { workspace_dir: Some(workspace.clone()), native_editor: Some(editor()), ..Config::default() }).is_err());
+    assert!(!workspace.exists());
+}
+
 #[cfg(all(feature = "editor-ffi", unix))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_stage3_editor_ffi_over_studio_server() {
-    if std::env::var("OPENBOF_EDITOR_HOST").ok().filter(|v| !v.trim().is_empty()).is_none() {
+    let Some(library) = std::env::var_os("OPENBOF_EDITOR_HOST").filter(|path| !path.is_empty()) else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let ws = dir.path().join("workspace");
-    fs::create_dir_all(&ws).unwrap();
-    let app = router(Config { workspace_dir: Some(ws), ..Config::default() }).unwrap();
+    };
+    let dir = tempdir().unwrap();
+    let native_editor = std::env::var_os("OPENBOF_EDITOR_STARTER").map(|module| {
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("CHECK.TXT"), b"fixture").unwrap();
+        NativeEditor { library: library.into(), game_module: module.into(), source: Some(bof3_studio_server::EditorSource::Disc(source)) }
+    });
+    let with_starter = native_editor.is_some();
+    let app = router(Config { workspace_dir: Some(dir.path().join("workspace")), native_editor, ..Config::default() }).unwrap();
 
     let caps = json_body(&app, "/api/v1/capabilities").await;
     assert_eq!(caps["studio"], true);
     assert_eq!(caps["engine_backend"], "dynamic_ffi");
+    let remote = Request::get("/api/v1/studio/engine/ws").header(header::HOST, "localhost").header(header::ORIGIN, "https://other.example").body(Body::empty()).unwrap();
+    assert_eq!(send(&app, remote).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(caps["binary_ws"], true);
     assert_eq!(caps["sse_events"], true);
 
-    let post_json = |uri: &'static str, payload: &'static str| {
-        let app_c = app.clone();
-        async move { app_c.oneshot(Request::builder().method("POST").uri(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(payload)).unwrap()).await.unwrap() }
-    };
+    let post_json = |uri: &'static str, payload: &'static str| send(&app, Request::post(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(payload)).unwrap());
 
     assert_eq!(post_json("/api/v1/studio/engine/mode", r#"{"action":"play"}"#).await.status(), StatusCode::OK);
     assert_eq!(post_json("/api/v1/studio/engine/mode", r#"{"action":"step"}"#).await.status(), StatusCode::OK);
     let st = json_body(&app, "/api/v1/studio/engine/status").await;
     assert_eq!(st["mode"], "paused");
     assert!(st["metrics"]["frame_index"].as_u64().unwrap_or(0) >= 1);
+    if with_starter {
+        let frame = "/api/v1/studio/engine/frame?w=320&h=180";
+        let before = bytes(get(&app, frame).await).await;
+        assert_eq!(post_json("/api/v1/studio/engine/command", r#"{"command":"score_player"}"#).await.status(), StatusCode::OK);
+        let state = json_body(&app, "/api/v1/studio/engine/state?domain=oracle").await;
+        assert_eq!(state["player_score"], 1);
+        assert_eq!(state["commands"], 1);
+        assert_eq!(state["ticks"], st["metrics"]["frame_index"]);
+        assert_ne!(bytes(get(&app, frame).await).await, before);
+        let read = post_json("/api/v1/studio/engine/command", r#"{"command":"vfs_read disc/check.txt"}"#).await;
+        assert_eq!(serde_json::from_slice::<Value>(&bytes(read).await).unwrap()["reply"], "fixture");
+        assert_eq!(json_body(&app, "/api/v1/vfs/index").await["files"], json!([]));
+        assert_eq!(caps["disc_attached"], false);
+    }
 
-    let entities = get(&app, "/api/v1/studio/engine/entities").await;
-    assert_eq!(entities.status(), StatusCode::OK);
-    assert!(!bytes(entities).await.is_empty());
-
+    let routes = ["/api/v1/studio/engine/status", "/api/v1/studio/engine/entities", "/api/v1/studio/engine/frame?w=64&h=64"];
     let mut tasks = Vec::new();
-    for i in 0..8 {
+    for path in routes.into_iter().cycle().take(8) {
         let app_c = app.clone();
         tasks.push(tokio::spawn(async move {
-            let path = match i % 3 {
-                0 => "/api/v1/studio/engine/status",
-                1 => "/api/v1/studio/engine/entities",
-                _ => "/api/v1/studio/engine/frame?w=64&h=64",
-            };
             let resp = get(&app_c, path).await;
-            assert_eq!(resp.status(), StatusCode::OK, "concurrent {i} ({path}) failed");
+            assert_eq!(resp.status(), StatusCode::OK, "concurrent request to {path} failed");
+            assert!(!bytes(resp).await.is_empty(), "empty response from {path}");
         }));
     }
     for task in tasks {
