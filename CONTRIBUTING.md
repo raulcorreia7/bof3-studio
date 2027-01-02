@@ -1,35 +1,26 @@
 # Contributing to Studio
 
-Studio builds `bof3-edit`, the desktop and headless editor for BOF3 archive data.
+Studio builds `bof3-studio-server`, the HTTP and WebSocket server for previews, disc and VFS byte-range streaming, and Studio authoring.
 
 ## Workspace and branches
 
-- Work in your own topic branch and Git worktree, not in a shared checkout of `main` or
-  `enhanced`:
+- Work in an isolated topic branch and Git worktree:
 
   ```sh
   git worktree add ../bof3-studio-<topic> -b <topic>
   ```
 
-- Retail game fixes belong in `bof3-decomp` `main` via pull request first, then sync through
-  `bof3-decomp` `enhanced` into the ports.
+- Retail fixes land in `bof3-decomp` `main` first, then sync into ports.
 - Mods target Enhanced; pack sources live in `bof3-modpacks` and releases in `bof3-mods`.
-- Run `make check` before reporting done, and describe the behavior and checks in the change.
+- Run `dprint check` and `make check` before opening or updating a pull request.
 
-## Release cadence
+## Releases
 
-Studio has no current versioned releases. When releases are added, accumulate user-visible changes
-and cut substantial releases when a meaningful batch is ready; avoid one-change minor or patch
-releases unless urgent (security, data loss, or a critical regression). Keep versions and
-changelogs coherent per repository.
+Studio does not publish versioned crate releases yet. When releases begin, group user-visible changes into meaningful batches rather than one-change patches, unless an urgent security, data-loss, or regression fix requires an immediate cut.
 
 ## Engineering rules
 
-- Keep module boundaries explicit; no hidden cross-layer calls or shared mutable globals.
-- Prefer shallow interfaces over deep implementations, data-first inputs, private details, and
-  composition over inheritance.
-- Keep modules small and cohesive; remove dead code and boilerplate instead of adding layers.
-- Make subsystems composable and replaceable at named seams; model editing lifecycle with
-  explicit state machines/data tables, validate inputs, and use plain domain-facing names without
-  unnecessary `Bof3`/`BOF3_` prefixes.
-- Test observable behavior with small deterministic tests; never commit game data or local paths.
+- Keep module boundaries explicit; avoid hidden cross-layer calls and shared mutable globals.
+- Use shallow interfaces, compact parameter structs, composition, and typed `thiserror` errors.
+- Delete dead code and wrappers instead of adding compatibility layers.
+- Write small, deterministic tests against synthetic fixtures; never commit game data or local paths.
