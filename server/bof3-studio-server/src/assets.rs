@@ -5,8 +5,8 @@ use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Extension, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
 use zip::{ZipArchive, result::ZipError};
 
-use crate::{App, Result, Server, blocking, component, open, relative, status};
+use crate::{App, PublicOrigin, Result, Server, blocking, component, open, relative, status};
 
 pub(crate) fn archive(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("pk4"))
@@ -40,11 +40,16 @@ fn listing(root: Option<&Dir>, packs: bool) -> Result<Vec<String>> {
     Ok(names)
 }
 
+pub(crate) struct CachedEngines {
+    modified_nanos: u128,
+    names: Arc<[String]>,
+}
+
 /// Lists only runnable WebAssembly engine directories (subdirectories containing `index.html`),
 /// filtering out bare `.wasm` files and the `latest` alias.
-fn list_runnable_engines(root: Option<&Dir>) -> Result<Vec<String>> {
-    let Some(root) = root else { return Ok(Vec::new()) };
+fn scan_runnable_engines(root: &Dir) -> Result<(Vec<String>, bool)> {
     let mut names = Vec::new();
+    let mut all_ready = true;
     for entry in root.entries().map_err(status)? {
         let entry = entry.map_err(status)?;
         let Ok(name) = entry.file_name().into_string() else { continue };
@@ -52,11 +57,38 @@ fn list_runnable_engines(root: Option<&Dir>) -> Result<Vec<String>> {
             continue;
         }
         let kind = entry.file_type().map_err(status)?;
-        if kind.is_dir() && root.open_dir(&name).and_then(|d| d.metadata("index.html")).is_ok_and(|m| m.is_file()) {
-            names.push(name);
+        if kind.is_dir() {
+            if root.open_dir(&name).and_then(|d| d.metadata("index.html")).is_ok_and(|m| m.is_file()) {
+                names.push(name);
+            } else {
+                all_ready = false;
+            }
         }
     }
     names.sort_unstable();
+    Ok((names, all_ready))
+}
+
+pub(crate) fn runnable_engines(app: &Server) -> Result<Arc<[String]>> {
+    let Some(root) = app.engines.as_ref() else {
+        return Ok(Arc::from([]));
+    };
+    let modified = root.metadata(".").ok().and_then(|m| m.modified().ok()).map(|t| t.into_std().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+    if let Some(stamp) = modified
+        && let Ok(guard) = app.engines_cache.read()
+        && let Some(cached) = guard.as_ref()
+        && cached.modified_nanos == stamp
+    {
+        return Ok(Arc::clone(&cached.names));
+    }
+    let (list, all_ready) = scan_runnable_engines(root)?;
+    let names: Arc<[String]> = Arc::from(list);
+    if all_ready
+        && let Some(stamp) = modified
+        && let Ok(mut guard) = app.engines_cache.write()
+    {
+        *guard = Some(CachedEngines { modified_nanos: stamp, names: Arc::clone(&names) });
+    }
     Ok(names)
 }
 
@@ -65,12 +97,14 @@ pub(crate) async fn packs(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(json!({"packs": packs})))
 }
 
-pub(crate) fn default_engine_name(app: &Server) -> Result<Option<String>> {
-    let names = list_runnable_engines(app.engines.as_ref())?;
+pub(crate) fn active_engine_name(app: &Server, is_public: bool) -> Result<Option<String>> {
+    let names = runnable_engines(app)?;
     if names.is_empty() {
         return Ok(None);
     }
-    if let Some(configured) = app.config.default_engine.as_deref()
+    let selected = if is_public { None } else { app.studio_engine.read().ok().and_then(|guard| guard.clone()) };
+    let preferred = selected.as_deref().or(app.config.default_engine.as_deref());
+    if let Some(configured) = preferred
         && names.iter().any(|name| name == configured)
     {
         return Ok(Some(configured.to_owned()));
@@ -78,33 +112,31 @@ pub(crate) fn default_engine_name(app: &Server) -> Result<Option<String>> {
     if names.iter().any(|name| name == "bof3-enhanced") {
         return Ok(Some("bof3-enhanced".to_owned()));
     }
-    Ok(names.into_iter().next())
+    Ok(names.first().cloned())
 }
 
-pub(crate) async fn engines(State(app): State<App>) -> Result<Json<Value>> {
-    blocking(move || {
-        let names = list_runnable_engines(app.engines.as_ref())?;
-        let default = default_engine_name(&app)?;
-        let latest = default.as_ref().map(|_| "/engines/latest/");
-        let entries: Vec<Value> = names
-            .iter()
-            .map(|name| {
-                json!({
-                    "id": name,
-                    "label": name,
-                    "url": format!("/engines/{name}/"),
-                    "latest": default.as_deref() == Some(name.as_str()),
-                })
+pub(crate) async fn engines(State(app): State<App>, public: Option<Extension<PublicOrigin>>) -> Result<Json<Value>> {
+    let is_public = public.is_some();
+    let names = runnable_engines(&app)?;
+    let default = active_engine_name(&app, is_public)?;
+    let latest = default.as_ref().map(|_| "/engines/latest/");
+    let entries: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            json!({
+                "id": name,
+                "label": name,
+                "url": format!("/engines/{name}/"),
+                "latest": default.as_deref() == Some(name.as_str()),
             })
-            .collect();
-        Ok(Json(json!({
-            "engines": names,
-            "default": default,
-            "latest": latest,
-            "entries": entries,
-        })))
-    })
-    .await
+        })
+        .collect();
+    Ok(Json(json!({
+        "engines": names.as_ref(),
+        "default": default,
+        "latest": latest,
+        "entries": entries,
+    })))
 }
 
 #[derive(Clone)]
@@ -187,7 +219,8 @@ pub(crate) async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
-pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, uri: Uri, headers: HeaderMap) -> Result<Response> {
+pub(crate) async fn engine(State(app): State<App>, public: Option<Extension<PublicOrigin>>, Path(path): Path<String>, uri: Uri, headers: HeaderMap) -> Result<Response> {
+    let is_public = public.is_some();
     let has_trailing_slash = path.ends_with('/');
     let trimmed = path.trim_end_matches('/').to_owned();
     let query = uri.query().map(str::to_owned);
@@ -195,7 +228,7 @@ pub(crate) async fn engine(State(app): State<App>, Path(path): Path<String>, uri
         let root = app.engines.as_ref().ok_or(StatusCode::NOT_FOUND)?;
         relative(&trimmed)?;
         let fs_path = if (trimmed == "latest" || trimmed.starts_with("latest/")) && root.metadata("latest").is_err() {
-            let default = default_engine_name(&app)?.ok_or(StatusCode::NOT_FOUND)?;
+            let default = active_engine_name(&app, is_public)?.ok_or(StatusCode::NOT_FOUND)?;
             if trimmed == "latest" { default } else { format!("{default}/{}", &trimmed["latest/".len()..]) }
         } else {
             trimmed.clone()
@@ -246,12 +279,13 @@ struct CachedZipEntry {
 struct CachedZip {
     len: u64,
     modified_nanos: u128,
+    file: Arc<File>,
     entries: Vec<CachedZipEntry>,
     by_name: HashMap<String, usize>,
 }
 
-/// Thread-safe cache of parsed ZIP/PK4 central directories keyed by pack identity.
-/// Eliminates repeated central-directory parsing on `/api/v1/vfs/index` and range reads.
+/// Thread-safe cache of parsed ZIP central directories and immutable file handles keyed by pack identity.
+/// Eliminates repeated central-directory parsing and `openat` calls on VFS/mod reads.
 #[derive(Default)]
 pub(crate) struct ZipIndexCache {
     packs: RwLock<HashMap<String, Arc<CachedZip>>>,
@@ -259,10 +293,16 @@ pub(crate) struct ZipIndexCache {
 
 impl ZipIndexCache {
     fn get_or_load(&self, cache_key: &str, root: &Dir, name: &str) -> Result<Arc<CachedZip>> {
-        let file = open(root, name)?;
-        let meta = file.metadata().map_err(status)?;
+        let meta = root.symlink_metadata(name).map_err(status)?;
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !kind.is_file() {
+            return Err(StatusCode::NOT_FOUND);
+        }
         let len = meta.len();
-        let modified_nanos = meta.modified().map_err(status)?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let modified_nanos = meta.modified().map_err(status)?.into_std().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
 
         if let Ok(guard) = self.packs.read()
             && let Some(cached) = guard.get(cache_key)
@@ -272,7 +312,8 @@ impl ZipIndexCache {
             return Ok(Arc::clone(cached));
         }
 
-        let mut zip = ZipArchive::new(BufReader::new(file)).map_err(zip_status)?;
+        let file = open(root, name)?;
+        let mut zip = ZipArchive::new(BufReader::new(&file)).map_err(zip_status)?;
         let mut entries = Vec::with_capacity(zip.len());
         let mut by_name = HashMap::with_capacity(zip.len());
         for index in 0..zip.len() {
@@ -289,7 +330,8 @@ impl ZipIndexCache {
             by_name.insert(entry_name.clone(), slot);
             entries.push(CachedZipEntry { name: entry_name, index, size, stored, data_start, safe });
         }
-        let cached = Arc::new(CachedZip { len, modified_nanos, entries, by_name });
+        drop(zip);
+        let cached = Arc::new(CachedZip { len, modified_nanos, file: Arc::new(file), entries, by_name });
         if let Ok(mut guard) = self.packs.write() {
             guard.insert(cache_key.to_owned(), Arc::clone(&cached));
         }
@@ -399,18 +441,47 @@ fn serve_file(mut file: File, headers: &HeaderMap) -> Result<Response> {
     })
 }
 
+const INLINE_PREAD_MAX: u64 = 256 * 1024;
+const PREAD_CHUNK_BYTES: usize = 64 * 1024;
+
+fn pread_body(file: Arc<File>, start: u64, len: u64) -> Result<Body> {
+    if len <= INLINE_PREAD_MAX {
+        let mut buf = vec![0u8; len as usize];
+        crate::disc::read_exact_at(&file, &mut buf, start).map_err(status)?;
+        return Ok(Body::from(Bytes::from(buf)));
+    }
+    let end = start.checked_add(len).ok_or(StatusCode::RANGE_NOT_SATISFIABLE)?;
+    let chunks = stream::try_unfold(start, move |offset| {
+        let file = Arc::clone(&file);
+        async move {
+            if offset >= end {
+                return Ok::<_, io::Error>(None);
+            }
+            let take = (end - offset).min(PREAD_CHUNK_BYTES as u64) as usize;
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; take];
+                crate::disc::read_exact_at(&file, &mut buf, offset)?;
+                Ok::<_, io::Error>(Bytes::from(buf))
+            })
+            .await??;
+            Ok(Some((bytes, offset + take as u64)))
+        }
+    });
+    Ok(Body::from_stream(chunks))
+}
+
 fn serve_pack_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, pack: &str, path: &str, headers: &HeaderMap) -> Result<Response> {
     component(pack)?;
     relative(path)?;
-    let kind = root.symlink_metadata(pack).map_err(status)?.file_type();
-    if kind.is_symlink() {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if kind.is_dir() {
-        let file = open(&root.open_dir(pack).map_err(status)?, path)?;
-        return serve_file(file, headers);
-    }
-    if !kind.is_file() || !archive(pack) {
+    if !archive(pack) {
+        let kind = root.symlink_metadata(pack).map_err(status)?.file_type();
+        if kind.is_symlink() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if kind.is_dir() {
+            let file = open(&root.open_dir(pack).map_err(status)?, path)?;
+            return serve_file(file, headers);
+        }
         return Err(StatusCode::NOT_FOUND);
     }
 
@@ -424,16 +495,14 @@ fn serve_pack_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, pack: &s
         return Err(StatusCode::FORBIDDEN);
     }
     let size = entry.size;
-    // Fast-path for Stored ZIP entries: direct positional seek with zero central-directory re-parse.
+    // Fast-path for Stored ZIP entries: positional pread over cached Arc<File> with zero openat.
     if entry.stored
         && let Some(data_start) = entry.data_start
     {
-        let mut file = open(root, pack)?;
+        let file = Arc::clone(&cached.file);
         return transfer(headers, size, move |offset, len| {
             let start = data_start.checked_add(offset).ok_or(StatusCode::RANGE_NOT_SATISFIABLE)?;
-            file.seek(SeekFrom::Start(start)).map_err(status)?;
-            let reader = tokio::fs::File::from_std(file).take(len);
-            Ok(Body::from_stream(ReaderStream::with_capacity(reader, 65536)))
+            pread_body(file, start, len)
         });
     }
 

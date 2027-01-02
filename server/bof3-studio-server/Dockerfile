@@ -23,7 +23,14 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY server/bof3-studio-server server/bof3-studio-server
 
-RUN cargo build --release -p bof3-studio-server --locked \
+# Optional cargo features (empty by default for the slim public-safe image; pass editor-ffi for native authoring).
+ARG CARGO_FEATURES=""
+
+RUN if [ -n "$CARGO_FEATURES" ]; then \
+        cargo build --release -p bof3-studio-server --locked --features "$CARGO_FEATURES"; \
+    else \
+        cargo build --release -p bof3-studio-server --locked; \
+    fi \
     && strip target/release/bof3-studio-server
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime

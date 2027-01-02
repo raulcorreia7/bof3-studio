@@ -1112,7 +1112,7 @@ async fn remaster_overrides_import_revert_and_read_only_csrf_guards() {
     assert_eq!(ro_post.status(), StatusCode::FORBIDDEN);
 }
 
-fn write_test_pk4(path: &std::path::Path, entries: &[(&str, &[u8])]) -> (u64, String) {
+fn write_test_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) -> (u64, String) {
     use sha2::{Digest, Sha256};
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -1187,8 +1187,8 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
     for (ed, ext, tag_a, tag_b) in [("faithful", "zip", b"F-A".as_slice(), b"F-B".as_slice()), ("hd", "pk4", b"H-A".as_slice(), b"H-B".as_slice())] {
         let packs_dir = mp.join(format!("editions/{ed}/packs"));
         fs::create_dir_all(&packs_dir).unwrap();
-        let (p_bytes, p_sha) = write_test_pk4(&packs_dir.join(format!("{ed}-4x.{ext}")), &[("mod.toml", format!("api_version = 1\nid = \"{ed}-4x\"\nprofile = \"4x\"\n").as_bytes())]);
-        let (a_bytes, a_sha) = write_test_pk4(
+        let (p_bytes, p_sha) = write_test_zip(&packs_dir.join(format!("{ed}-4x.{ext}")), &[("mod.toml", format!("api_version = 1\nid = \"{ed}-4x\"\nprofile = \"4x\"\n").as_bytes())]);
+        let (a_bytes, a_sha) = write_test_zip(
             &packs_dir.join(format!("{ed}-areas-000.{ext}")),
             &[("mod.toml", format!("api_version = 1\nid = \"{ed}-areas-000\"\ntextures = true\n").as_bytes()), (&format!("media/render/{k1}.png"), tag_a), (&format!("media/render/{k2}.png"), tag_b)],
         );
@@ -1207,8 +1207,8 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
         .unwrap();
     }
     fs::create_dir_all(mp.join("addons")).unwrap();
-    write_test_pk4(&mp.join("addons/illustrated-items.zip"), &[("mod.toml", b"api_version = 1\nid = \"illustrated-items\"\n")]);
-    write_test_pk4(&mp.join("addons/faithful-items.pk4"), &[("mod.toml", b"api_version = 1\nid = \"faithful-items\"\n")]);
+    write_test_zip(&mp.join("addons/illustrated-items.zip"), &[("mod.toml", b"api_version = 1\nid = \"illustrated-items\"\n")]);
+    write_test_zip(&mp.join("addons/faithful-items.pk4"), &[("mod.toml", b"api_version = 1\nid = \"faithful-items\"\n")]);
 
     fs::create_dir_all(mp.join("bindings")).unwrap();
     fs::write(
@@ -1544,6 +1544,15 @@ async fn assert_public_blocked_routes(public: &Router) {
         "/bof3-previews/studio",
         "/bof3-previews/studio/index.html",
         "/api/v1/studio/status",
+        "/api/v1/studio/engine/views",
+        "/api/v1/studio/engine/preview",
+        "/api/v1/studio/engine/select",
+        "/api/v1/studio/engine/status",
+        "/api/v1/studio/engine/frame",
+        "/api/v1/studio/engine/ws",
+        "/api/v1/studio/engine/entities",
+        "/api/v1/studio/engine/state",
+        "/api/v1/studio/engine/command",
         "/api/v1/studio/engine/field",
         "/api/v1/studio/engine/field/mod",
         "/api/v1/capture",
@@ -1720,8 +1729,8 @@ async fn mods_prefer_zip_primary_with_transparent_pk4_fallback() {
     let (_root, work, out) = remaster_fixture();
     let mods = out.join("mods");
     fs::create_dir_all(&mods).unwrap();
-    write_test_pk4(&mods.join("alpha.zip"), &[("a", b"zip-data")]);
-    write_test_pk4(&mods.join("legacy.pk4"), &[("a", b"pk4-data")]);
+    write_test_zip(&mods.join("alpha.zip"), &[("a", b"zip-data")]);
+    write_test_zip(&mods.join("legacy.pk4"), &[("a", b"pk4-data")]);
     fs::write(
         mods.join("catalog.toml"),
         "schema = 1\nversion = 1\n[[packs]]\nid = \"alpha\"\nname = \"Alpha\"\nversion = \"1\"\ncategory = \"mod\"\nurl = \"alpha\"\n[[packs]]\nid = \"legacy\"\nname = \"Legacy\"\nversion = \"1\"\ncategory = \"mod\"\nurl = \"legacy\"\n[[packs]]\nid = \"absent\"\nname = \"Absent\"\nversion = \"1\"\ncategory = \"mod\"\nurl = \"absent\"\n",
@@ -1731,8 +1740,8 @@ async fn mods_prefer_zip_primary_with_transparent_pk4_fallback() {
     let t4 = out.join("t4-packages");
     let zip_pkg = t4.join("modern.zip");
     let pk4_pkg = t4.join("compat.pk4");
-    let (zip_bytes, zip_sha) = write_test_pk4(&zip_pkg, &[("mod.toml", b"id = \"modern\"\n")]);
-    let (pk4_bytes, pk4_sha) = write_test_pk4(&pk4_pkg, &[("mod.toml", b"id = \"compat\"\n")]);
+    let (zip_bytes, zip_sha) = write_test_zip(&zip_pkg, &[("mod.toml", b"id = \"modern\"\n")]);
+    let (pk4_bytes, pk4_sha) = write_test_zip(&pk4_pkg, &[("mod.toml", b"id = \"compat\"\n")]);
     fs::write(
         t4.join("packages.json"),
         json!({
@@ -1762,4 +1771,208 @@ async fn mods_prefer_zip_primary_with_transparent_pk4_fallback() {
     let remaster_idx = json_body(&app, "/api/v1/remaster/index").await;
     let names: Vec<&str> = remaster_idx["summary"]["t4"]["packs"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["modern.zip", "compat.pk4"]);
+}
+
+#[tokio::test]
+async fn studio_openbof3_all_states_preview_and_engine_switching() {
+    let root = tempdir().unwrap();
+    let cfg = setup_dual_router_fixtures(root.path(), Some("https://previews.example".into()));
+    fs::create_dir_all(cfg.engine_dir.as_ref().unwrap().join("openbof3")).unwrap();
+    fs::write(cfg.engine_dir.as_ref().unwrap().join("openbof3/index.html"), b"<!doctype html><title>OpenBOF3</title>").unwrap();
+    let DualRouters { studio, public } = dual_routers(cfg).unwrap();
+
+    // Views catalog lists all 10 OpenBOF3 preview views and both mounted WASM engines.
+    let catalog = json_body(&studio, "/api/v1/studio/engine/views").await;
+    let view_ids: Vec<&str> = catalog["views"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(view_ids, vec!["field", "battle", "spells", "camp", "dialogue", "fishing", "fairy_village", "dragon_forms", "shaders_mods", "menus_ui"]);
+    assert_eq!(catalog["engines"], json!(["bof3-enhanced", "openbof3"]));
+    assert_eq!(catalog["active_engine"], "bof3-enhanced");
+    assert_eq!(catalog["state_domains"].as_array().unwrap().len(), 12);
+
+    // Every preview view applies cleanly on the Studio router.
+    for view in view_ids {
+        let payload = json!({ "view": view, "area_id": 24, "camera_offset_y": -16, "lighting": true, "ao": true, "shadows": true });
+        let resp = send(&studio, Request::post("/api/v1/studio/engine/preview").header(header::CONTENT_TYPE, "application/json").body(Body::from(payload.to_string())).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK, "preview view {view} failed");
+        let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["view"], view);
+    }
+
+    // Combined state patch, asset reload, spell parameters, and play mode update apply atomically.
+    let rich_payload = json!({
+        "view": "spells",
+        "encounter_id": 12,
+        "spell_id": 42,
+        "caster": "ryu",
+        "state_domain": "party",
+        "state_patch": { "zenny": 7777 },
+        "reload_asset": "textures/hero.png",
+        "mode": "play",
+    });
+    let rich_resp = send(&studio, Request::post("/api/v1/studio/engine/preview").header(header::CONTENT_TYPE, "application/json").body(Body::from(rich_payload.to_string())).unwrap()).await;
+    assert_eq!(rich_resp.status(), StatusCode::OK);
+    let rich_body: Value = serde_json::from_slice(&bytes(rich_resp).await).unwrap();
+    assert_eq!(rich_body["mode"], "playing");
+    assert_eq!(rich_body["state"]["party"]["zenny"], 7777);
+    let applied: Vec<&str> = rich_body["applied"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    for expected in ["state:party", "reload:textures/hero.png", "mode:playing"] {
+        assert!(applied.contains(&expected), "missing {expected} in applied={applied:?}");
+    }
+
+    // Invalid preview parameters fail closed with 400.
+    for bad in [
+        json!({ "view": "unknown" }),
+        json!({ "view": "field", "area_id": 200 }),
+        json!({ "view": "battle", "encounter_id": 0 }),
+        json!({ "view": "spells", "spell_id": 228 }),
+        json!({ "view": "spells", "caster": "invalid_caster" }),
+        json!({ "view": "field", "camera_offset_y": 4096 }),
+        json!({ "view": "field", "state_domain": "bogus" }),
+        json!({ "view": "field", "state_patch": { "zoom": 1.2 } }),
+        json!({ "view": "shaders_mods", "reload_asset": "../escape.png" }),
+        json!({ "view": "field", "mode": "warp" }),
+    ] {
+        let resp = send(&studio, Request::post("/api/v1/studio/engine/preview").header(header::CONTENT_TYPE, "application/json").body(Body::from(bad.to_string())).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+    }
+
+    // Switching Studio's active engine leaves the public listener pinned to the configured default.
+    let switch_resp = send(&studio, Request::post("/api/v1/studio/engine/select").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"engine":"openbof3"}"#)).unwrap()).await;
+    assert_eq!(switch_resp.status(), StatusCode::OK);
+    let switched: Value = serde_json::from_slice(&bytes(switch_resp).await).unwrap();
+    assert_eq!(switched["engine"], "openbof3");
+    assert_eq!(json_body(&studio, "/api/v1/health").await["default_engine"], "openbof3");
+    assert_eq!(json_body(&studio, "/api/v1/engines").await["default"], "openbof3");
+    assert_eq!(bytes(get(&studio, "/engines/latest/").await).await, "<!doctype html><title>OpenBOF3</title>");
+    assert_eq!(json_body(&public, "/api/v1/health").await["default_engine"], "bof3-enhanced");
+    assert_eq!(json_body(&public, "/api/v1/engines").await["default"], "bof3-enhanced");
+
+    let missing_resp = send(&studio, Request::post("/api/v1/studio/engine/select").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"engine":"missing"}"#)).unwrap()).await;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    let bad_resp = send(&studio, Request::post("/api/v1/studio/engine/select").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"engine":"../escape"}"#)).unwrap()).await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Read-only mode blocks both mutating Studio endpoints with 403.
+    let ro_dir = tempdir().unwrap();
+    let mut ro_cfg = setup_dual_router_fixtures(ro_dir.path(), None);
+    ro_cfg.read_only = true;
+    let ro_app = router(ro_cfg).unwrap();
+    for (uri, body) in [("/api/v1/studio/engine/preview", r#"{"view":"field"}"#), ("/api/v1/studio/engine/select", r#"{"engine":"bof3-enhanced"}"#)] {
+        let resp = send(&ro_app, Request::post(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "read-only POST {uri} should be 403");
+    }
+}
+
+fn summarize_latencies(label: &str, mut samples_us: Vec<u128>, total_secs: f64, bytes_per_req: usize) {
+    samples_us.sort_unstable();
+    let count = samples_us.len();
+    let p50 = samples_us[count / 2];
+    let p99 = samples_us[(count * 99) / 100];
+    let rps = count as f64 / total_secs;
+    let mib_s = (count * bytes_per_req) as f64 / (1024.0 * 1024.0) / total_secs;
+    println!("BENCH {label}: req/s={rps:.0} MiB/s={mib_s:.1} p50={p50}us p99={p99}us n={count}");
+}
+
+async fn bench_disc_warm(app: &Router, blocks: usize, iters: usize) {
+    let mut samples = Vec::with_capacity(iters);
+    // Warm the target block set into the SIEVE cache.
+    for b in 0..blocks {
+        let start = b * 65536;
+        let end = start + 65535;
+        let resp = send(app, Request::get(DISC).header(header::RANGE, format!("bytes={start}-{end}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let _ = to_bytes(resp.into_body(), 128 * 1024).await.unwrap();
+    }
+    let t0 = std::time::Instant::now();
+    for i in 0..iters {
+        let b = (i * 37) % blocks;
+        let start = b * 65536;
+        let end = start + 65535;
+        let s = std::time::Instant::now();
+        let resp = send(app, Request::get(DISC).header(header::RANGE, format!("bytes={start}-{end}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let body = to_bytes(resp.into_body(), 128 * 1024).await.unwrap();
+        assert_eq!(body.len(), 65536);
+        samples.push(s.elapsed().as_micros());
+    }
+    summarize_latencies(&format!("disc_warm_{blocks}blk_64k"), samples, t0.elapsed().as_secs_f64(), 65536);
+}
+
+struct BenchCase<'a> {
+    label: &'a str,
+    uri: &'a str,
+    range_hdr: Option<&'a str>,
+    iters: usize,
+    expected_bytes: usize,
+}
+
+async fn bench_get(app: &Router, case: BenchCase<'_>) -> usize {
+    for _ in 0..16 {
+        let mut req = Request::get(case.uri);
+        if let Some(r) = case.range_hdr {
+            req = req.header(header::RANGE, r);
+        }
+        let resp = send(app, req.body(Body::empty()).unwrap()).await;
+        let _ = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
+    }
+    let mut samples = Vec::with_capacity(case.iters);
+    let t0 = std::time::Instant::now();
+    for _ in 0..case.iters {
+        let mut req = Request::get(case.uri);
+        if let Some(r) = case.range_hdr {
+            req = req.header(header::RANGE, r);
+        }
+        let s = std::time::Instant::now();
+        let resp = send(app, req.body(Body::empty()).unwrap()).await;
+        let body = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
+        assert_eq!(body.len(), case.expected_bytes);
+        samples.push(s.elapsed().as_micros());
+    }
+    summarize_latencies(case.label, samples, t0.elapsed().as_secs_f64(), case.expected_bytes);
+    case.iters
+}
+
+#[tokio::test]
+#[ignore = "manual release hot-path benchmark"]
+async fn perf_hot_paths() {
+    let root = tempdir().unwrap();
+    let disc_path = root.path().join("disc.bin");
+    {
+        let mut file = File::create(&disc_path).unwrap();
+        let block = vec![0x5Au8; 65536];
+        for _ in 0..1024 {
+            file.write_all(&block).unwrap();
+        }
+    }
+    let vfs_dir = root.path().join("vfs");
+    fs::create_dir_all(&vfs_dir).unwrap();
+    let data_4k = vec![0x41u8; 4096];
+    let data_64k = vec![0x42u8; 65536];
+    write_test_zip(&vfs_dir.join("stored.zip"), &[("small.bin", &data_4k), ("chunk.bin", &data_64k)]);
+
+    let engines_dir = root.path().join("engines");
+    fs::create_dir_all(engines_dir.join("bof3-enhanced")).unwrap();
+    fs::create_dir_all(engines_dir.join("openbof3")).unwrap();
+    fs::write(engines_dir.join("bof3-enhanced/index.html"), b"<!doctype html>").unwrap();
+    fs::write(engines_dir.join("openbof3/index.html"), b"<!doctype html>").unwrap();
+
+    let app = router(Config { disc: Some(disc_path), vfs_dir: Some(vfs_dir), engine_dir: Some(engines_dir), cache_mb: Some(64), ..Config::default() }).unwrap();
+
+    bench_disc_warm(&app, 256, 2000).await;
+    bench_disc_warm(&app, 1024, 2000).await;
+    let health_len = bytes(get(&app, "/api/v1/health").await).await.len();
+    let engines_len = bytes(get(&app, "/api/v1/engines").await).await.len();
+    let mut total_iters = 0usize;
+    for case in [
+        BenchCase { label: "vfs_zip_full_4k", uri: "/api/v1/vfs/stored.zip/small.bin", range_hdr: None, iters: 1000, expected_bytes: 4096 },
+        BenchCase { label: "vfs_zip_range_4k", uri: "/api/v1/vfs/stored.zip/small.bin", range_hdr: Some("bytes=0-4095"), iters: 1000, expected_bytes: 4096 },
+        BenchCase { label: "vfs_zip_full_64k", uri: "/api/v1/vfs/stored.zip/chunk.bin", range_hdr: None, iters: 1000, expected_bytes: 65536 },
+        BenchCase { label: "vfs_zip_range_64k", uri: "/api/v1/vfs/stored.zip/chunk.bin", range_hdr: Some("bytes=0-65535"), iters: 1000, expected_bytes: 65536 },
+        BenchCase { label: "api_health", uri: "/api/v1/health", range_hdr: None, iters: 2000, expected_bytes: health_len },
+        BenchCase { label: "api_engines", uri: "/api/v1/engines", range_hdr: None, iters: 2000, expected_bytes: engines_len },
+    ] {
+        total_iters += bench_get(&app, case).await;
+    }
+    assert_eq!(total_iters, 8000);
 }

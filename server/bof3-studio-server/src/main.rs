@@ -40,7 +40,7 @@ fn csv_option(args: &mut Arguments, flag: &'static str, variable: &str) -> Resul
     Ok(raw.map(|s| s.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()).unwrap_or_default())
 }
 
-fn native_editor(args: &mut Arguments, bind: SocketAddr) -> Result<Option<NativeEditor>, Box<dyn std::error::Error>> {
+fn native_editor(args: &mut Arguments, bind: SocketAddr, allow_remote: bool, auth_token: Option<&str>) -> Result<Option<NativeEditor>, Box<dyn std::error::Error>> {
     let library = args.opt_value_from_str("--editor-host")?;
     let game_module = args.opt_value_from_str("--game-module")?;
     let mut packs = args.values_from_str("--editor-pack")?;
@@ -51,9 +51,21 @@ fn native_editor(args: &mut Arguments, bind: SocketAddr) -> Result<Option<Native
         (_, Some(disc)) => Some(EditorSource::Preview { disc, packs }),
         (_, None) => return Err("multiple --editor-pack paths require --editor-disc".into()),
     };
+    let has_token = auth_token.is_some_and(|token| !token.is_empty());
     match (library, game_module, source) {
-        (None, None, None) => Ok(None),
+        (None, None, None) => {
+            if allow_remote && !has_token {
+                return Err("--allow-remote-editor requires --auth-token".into());
+            }
+            Ok(None)
+        }
         (Some(library), Some(game_module), source) if bind.ip().is_loopback() => Ok(Some(NativeEditor { library, game_module, source })),
+        (Some(library), Some(game_module), source) if allow_remote => {
+            if !has_token {
+                return Err("--allow-remote-editor requires --auth-token".into());
+            }
+            Ok(Some(NativeEditor { library, game_module, source }))
+        }
         (Some(_), Some(_), _) => Err("native authoring requires a loopback --bind address".into()),
         _ => Err("provide both --editor-host LIBRARY and --game-module MODULE for native authoring".into()),
     }
@@ -99,22 +111,25 @@ fn validate_binds_rejects_colliding_ports() {
 
 #[test]
 fn native_authoring_requires_explicit_local_flags() {
-    let parse = |ip: [u8; 4], flags: &[&str]| {
+    let parse = |ip: [u8; 4], flags: &[&str], allow_remote: bool, token: Option<&str>| {
         let mut args = Arguments::from_vec(flags.iter().map(Into::into).collect());
-        native_editor(&mut args, (ip, 8080).into())
+        native_editor(&mut args, (ip, 8080).into(), allow_remote, token)
     };
     let loopback = [127, 0, 0, 1];
     let host = ["--editor-host", "libhost", "--game-module", "game"];
-    assert!(parse(loopback, &[]).unwrap().is_none());
-    let editor = parse(loopback, &host).unwrap().unwrap();
+    assert!(parse(loopback, &[], false, None).unwrap().is_none());
+    let editor = parse(loopback, &host, false, None).unwrap().unwrap();
     assert_eq!(editor.library, std::path::Path::new("libhost"));
     assert_eq!(editor.game_module, std::path::Path::new("game"));
     assert!(editor.source.is_none());
-    assert!(parse([0; 4], &host).is_err());
-    assert!(parse(loopback, &["--editor-disc", "source"]).is_err());
-    let mounted = parse(loopback, &[&host[..], &["--editor-disc", "source", "--editor-pack", "pack"]].concat()).unwrap().unwrap();
+    assert!(parse([0; 4], &host, false, None).is_err());
+    assert_eq!(parse([0; 4], &host, true, None).err().map(|e| e.to_string()), Some("--allow-remote-editor requires --auth-token".into()));
+    assert_eq!(parse([0; 4], &host, true, Some("")).err().map(|e| e.to_string()), Some("--allow-remote-editor requires --auth-token".into()));
+    assert!(parse([0; 4], &host, true, Some("secret-token")).unwrap().is_some());
+    assert!(parse(loopback, &["--editor-disc", "source"], false, None).is_err());
+    let mounted = parse(loopback, &[&host[..], &["--editor-disc", "source", "--editor-pack", "pack"]].concat(), false, None).unwrap().unwrap();
     assert!(matches!(mounted.source, Some(EditorSource::Preview {disc, packs}) if disc == std::path::Path::new("source") && packs == [std::path::Path::new("pack")]));
-    let preview = parse(loopback, &[&host[..], &["--editor-disc", "game data"]].concat()).unwrap().unwrap();
+    let preview = parse(loopback, &[&host[..], &["--editor-disc", "game data"]].concat(), false, None).unwrap().unwrap();
     assert!(matches!(preview.source, Some(EditorSource::Disc(disc)) if disc == std::path::Path::new("game data")));
 }
 
@@ -136,6 +151,8 @@ fn load_config(args: &mut Arguments) -> Result<(SocketAddr, Option<SocketAddr>, 
     let bind: SocketAddr = option(args, "--bind", "BOF3_BIND")?.unwrap_or(([127, 0, 0, 1], 8080).into());
     let public_bind: Option<SocketAddr> = option(args, "--public-bind", "BOF3_PUBLIC_BIND")?;
     validate_binds(bind, public_bind)?;
+    let auth_token: Option<String> = option(args, "--auth-token", "BOF3_AUTH_TOKEN")?;
+    let allow_remote_editor = bool_option(args, "--allow-remote-editor", "BOF3_ALLOW_REMOTE_EDITOR")?;
     let config = Config {
         data_dir: option(args, "--data-dir", "BOF3_DATA_DIR")?,
         disc: option(args, "--disc", "BOF3_DISC")?,
@@ -151,7 +168,7 @@ fn load_config(args: &mut Arguments) -> Result<(SocketAddr, Option<SocketAddr>, 
         engine_dir: option(args, "--engine-dir", "BOF3_ENGINES_DIR")?,
         default_engine: option(args, "--default-engine", "BOF3_DEFAULT_ENGINE")?,
         engine_bin: option(args, "--engine-bin", "BOF3_ENGINE_BIN")?,
-        native_editor: native_editor(args, bind)?,
+        native_editor: native_editor(args, bind, allow_remote_editor, auth_token.as_deref())?,
         workspace_dir: option(args, "--workspace", "BOF3_WORKSPACE_DIR")?,
         disc_dir: option(args, "--disc-dir", "BOF3_DISC_DIR")?,
         public_url: option(args, "--public-url", "BOF3_PUBLIC_URL")?,
@@ -161,7 +178,7 @@ fn load_config(args: &mut Arguments) -> Result<(SocketAddr, Option<SocketAddr>, 
         coop_coep: option::<CoopCoepMode>(args, "--coop-coep", "BOF3_COOP_COEP")?.unwrap_or_default(),
         cache_mb: option(args, "--cache-mb", "BOF3_CACHE_MB")?,
         read_only: bool_option(args, "--read-only", "BOF3_READ_ONLY")?,
-        auth_token: option(args, "--auth-token", "BOF3_AUTH_TOKEN")?,
+        auth_token,
         mod_catalog_url: option(args, "--mod-catalog-url", "BOF3_MOD_CATALOG_URL")?,
         remaster_work: option(args, "--remaster-work", "BOF3_REMASTER_WORK")?,
         remaster_out: option(args, "--remaster-out", "BOF3_REMASTER_OUT")?,
@@ -192,9 +209,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         println!(
-            "bof3-studio-server [--bind 127.0.0.1:8080] [--public-bind ADDR] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--remaster-work DIR] [--remaster-out DIR] [--modpacks-dir DIR] [--public-url URL] [--public-site-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--mod-catalog-url URL]"
+            "bof3-studio-server [--bind 127.0.0.1:8080] [--public-bind ADDR] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--remaster-work DIR] [--remaster-out DIR] [--modpacks-dir DIR] [--public-url URL] [--public-site-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--allow-remote-editor] [--mod-catalog-url URL]"
         );
-        println!("Native authoring (Unix, --features editor-ffi): --workspace DIR --editor-host LIBRARY --game-module MODULE [--editor-disc SOURCE] [--editor-pack DIR_OR_ZIP]... Loopback only.");
+        println!(
+            "Native authoring (Unix, --features editor-ffi): --workspace DIR --editor-host LIBRARY --game-module MODULE [--editor-disc SOURCE] [--editor-pack DIR_OR_ZIP]... Loopback by default; --allow-remote-editor requires --auth-token."
+        );
         return Ok(());
     }
 
