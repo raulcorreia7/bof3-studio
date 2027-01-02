@@ -16,7 +16,7 @@ use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use cap_std::fs::Dir;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -26,6 +26,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::{Result, blocking, component, open, relative, status};
 
 const MAX_COOK_BODY: usize = 12 * 1024 * 1024;
+// OpenBOF reads at most 1 MiB of field edits across mounted packs.
+const MAX_FIELD_EDITS_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_QUERY: usize = 8192;
 const MAX_BATCH_IMAGES: usize = 64;
 const MAX_BATCH_PATH_LEN: usize = 192;
@@ -701,6 +703,71 @@ fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
         zip.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     Ok(cursor.into_inner())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FieldMod {
+    title: String,
+    patch: FieldPatch,
+    control_script: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FieldPatch {
+    schema: u8,
+    area: u16,
+    edits: Vec<FieldEdit>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum FieldEdit {
+    Height { x: u16, z: u16, y: f64 },
+    Placement { id: u32, x: f64, y: f64, z: f64, yaw: f64, scale: f64 },
+    Vertex { id: u32, vertex: u32, local: [f64; 3] },
+}
+
+impl FieldEdit {
+    // Match the native field commands. The mounted game checks map and mesh membership.
+    fn valid(&self) -> bool {
+        match *self {
+            Self::Height { y, .. } => (-16.0..=15.875).contains(&y) && (y * 8.0).fract() == 0.0,
+            Self::Placement { x, y, z, yaw, scale, .. } => x >= -0.5 && z >= -0.5 && (-128.0..=127.0).contains(&y) && yaw.abs() <= 360.0 && (0.125..=8.0).contains(&scale),
+            Self::Vertex { local, .. } => local.iter().all(|v| v.abs() <= 128.0),
+        }
+    }
+}
+
+pub(crate) async fn field_mod(axum::Json(FieldMod { title, patch, control_script }): axum::Json<FieldMod>) -> Result<Response> {
+    blocking(move || {
+        let title = title.trim();
+        if title.is_empty() || title.chars().any(char::is_control) || patch.schema != 1 || patch.area == u16::MAX || patch.edits.is_empty() || !patch.edits.iter().all(FieldEdit::valid) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let digest = sha256_hex(title.as_bytes());
+        let mut stem = title.split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("_").to_ascii_lowercase();
+        stem.truncate(32);
+        let id = format!("studio.area_{:03}_{}_{}", patch.area, stem.trim_end_matches('_'), &digest[..12]);
+        let manifest = toml::to_string(&json!({"pack": {
+            "format_version": 1, "id": id, "version": "1.0.0", "sdk_api_version": "1.0", "kind": "mod", "title": title,
+        }}))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let edits = serde_json::to_vec(&patch).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if edits.len() > MAX_FIELD_EDITS_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let mut entries = BTreeMap::from([("pack.toml".to_owned(), manifest.into_bytes()), ("field/edits.json".to_owned(), edits)]);
+        if let Some(script) = control_script {
+            if script.trim().is_empty() || script.contains('\0') {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            entries.insert("scripts/control.luau".to_owned(), script.into_bytes());
+        }
+        Ok(zip_download(&format!("{id}.zip"), write_pk4_bytes(&entries)?))
+    })
+    .await
 }
 
 fn zip_download(filename: &str, bytes: Vec<u8>) -> Response {

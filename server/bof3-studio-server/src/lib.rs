@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bof3_studio_core::api::{StudioState, routes as studio_routes};
+use bof3_studio_core::engine_host::{EngineHost, EngineHostKind};
 use bof3_studio_core::http::studio_api_router;
 use bof3_studio_core::workspace::Workspace;
 use bof3_studio_schema::{CapabilitiesResponse, HealthResponse};
@@ -49,6 +50,55 @@ impl std::str::FromStr for CoopCoepMode {
     }
 }
 
+pub enum EditorSource {
+    Pack(PathBuf),
+    Disc(PathBuf),
+    Preview { disc: PathBuf, packs: Vec<PathBuf> },
+}
+
+pub struct NativeEditor {
+    pub library: PathBuf,
+    pub game_module: PathBuf,
+    pub source: Option<EditorSource>,
+}
+
+impl NativeEditor {
+    #[cfg(all(feature = "editor-ffi", unix))]
+    fn connect(self) -> io::Result<Box<dyn EngineHost + Send>> {
+        use bof3_studio_core::engine_host::{DynamicEditorHost, EditorHostConfigC};
+        use std::ffi::CString;
+
+        let canonical = |path: PathBuf, flag: &str| path.canonicalize().map_err(|e| io::Error::new(e.kind(), format!("cannot resolve {flag}: {e}")));
+        let name = |path: PathBuf, flag: &str| -> io::Result<String> {
+            canonical(path, flag)?.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{flag} must be UTF-8")))
+        };
+        let library = canonical(self.library, "--editor-host")?;
+        let module = CString::new(name(self.game_module, "--game-module")?)?;
+        let pack = match self.source {
+            Some(EditorSource::Pack(path)) => Some(CString::new(name(path, "--editor-pack")?)?),
+            Some(EditorSource::Disc(path)) => Some(CString::new(format!("disc:{}", name(path, "--editor-disc")?))?),
+            Some(EditorSource::Preview { disc, packs }) => {
+                let paths = packs.into_iter().map(|p| name(p, "--editor-pack")).collect::<io::Result<Vec<_>>>()?;
+                let source = json!({ "disc": name(disc, "--editor-disc")?, "pack": paths });
+                Some(CString::new(format!("preview:{source}"))?)
+            }
+            None => None,
+        };
+        // The FFI copies both strings before starting its session owner thread.
+        let config = EditorHostConfigC { game_module_path: module.as_ptr(), pack_path: pack.as_deref().map_or(std::ptr::null(), std::ffi::CStr::as_ptr), ..EditorHostConfigC::headless(320, 180) };
+        let host = DynamicEditorHost::load_with_config(&library, &config).map_err(io::Error::other)?;
+        if !host.has_render_rgba() {
+            return Err(io::Error::other("native editor host requires engine_editor_render_rgba"));
+        }
+        Ok(Box::new(host))
+    }
+
+    #[cfg(not(all(feature = "editor-ffi", unix)))]
+    fn connect(self) -> io::Result<Box<dyn EngineHost + Send>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "native authoring requires a Unix build with --features editor-ffi"))
+    }
+}
+
 #[derive(Default)]
 pub struct Config {
     pub data_dir: Option<PathBuf>,
@@ -65,6 +115,7 @@ pub struct Config {
     pub engine_dir: Option<PathBuf>,
     pub default_engine: Option<String>,
     pub engine_bin: Option<PathBuf>,
+    pub native_editor: Option<NativeEditor>,
     pub workspace_dir: Option<PathBuf>,
     pub disc_dir: Option<PathBuf>,
     pub public_url: Option<String>,
@@ -81,6 +132,26 @@ pub struct Config {
 }
 
 impl Config {
+    fn open_studio(&mut self) -> io::Result<Option<Arc<StudioState>>> {
+        let Some(dir) = self.workspace_dir.as_deref() else {
+            if self.native_editor.is_some() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "native authoring requires --workspace DIR"));
+            }
+            return Ok(None);
+        };
+        let editor = match self.native_editor.take() {
+            Some(editor) => Some(editor.connect()?),
+            None => None,
+        };
+        let workspace = Workspace::open_or_create(dir).map_err(io::Error::other)?;
+        let mut state = StudioState::from_workspace_with_options(workspace, String::new(), None, self.disc_dir.clone(), self.previews_dir.clone());
+        if let Some(host) = editor {
+            state.engine_host = std::sync::Mutex::new(host);
+            state.engine_host_kind = EngineHostKind::DynamicFfi;
+        }
+        Ok(Some(Arc::new(state)))
+    }
+
     /// Auto-discovers standard subdirectories under `data_dir` without overwriting explicit flags.
     pub fn resolve_data_dir(&mut self) -> io::Result<()> {
         let Some(root) = self.data_dir.clone() else {
@@ -148,13 +219,7 @@ pub fn router(mut config: Config) -> io::Result<Router> {
     let directory = |path: &Path| Dir::open_ambient_dir(path, cap_std::ambient_authority());
     let remaster_state = remaster::RemasterState::open(config.remaster_work.as_deref(), config.remaster_out.as_deref())?;
     let modpacks_state = modpacks::ModpacksState::open(config.modpacks_dir.as_deref())?;
-    let studio = match config.workspace_dir.as_deref() {
-        Some(dir) => {
-            let ws = Workspace::open_or_create(dir).map_err(io::Error::other)?;
-            Some(Arc::new(StudioState::from_workspace_with_options(ws, String::new(), None, config.disc_dir.clone(), config.previews_dir.clone())))
-        }
-        None => None,
-    };
+    let studio = config.open_studio()?;
     let cache_mb = config.cache_mb.unwrap_or(disc::DEFAULT_CACHE_MB);
     let app = Server {
         disc: config.disc.as_deref().map(|p| disc::Disc::open_with_cache_mb(p, cache_mb)).transpose()?.map(Arc::new),
@@ -185,6 +250,8 @@ pub fn router(mut config: Config) -> io::Result<Router> {
         .route("/slices/{id}/manifest", get(slices::manifest))
         .route("/slices/{id}/state", get(slices::state))
         .merge(vfs)
+        .route("/studio/engine/field", post(field_snapshot).layer(CompressionLayer::new().quality(CompressionLevel::Fastest)))
+        .route("/studio/engine/field/mod", post(modpacks::field_mod))
         .route("/mods/list", get(assets::packs))
         .route("/mods/catalog", get(mods::catalog))
         .route("/mods/state", get(mods::get_state).post(mods::set_state))
@@ -247,6 +314,8 @@ struct ServerHealth {
     base: HealthResponse,
     slices: bool,
     mods: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    native_editor: bool,
 }
 
 async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
@@ -260,7 +329,50 @@ async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
         base: HealthResponse { ok: true, disc: app.disc.is_some(), capture: app.config.engine_bin.is_some(), studio: app.studio.is_some(), default_engine, engine_url },
         slices: app.slices.is_some(),
         mods: app.mods.is_some(),
+        native_editor: !app.config.read_only && app.studio.as_ref().is_some_and(|s| s.engine_host_kind == EngineHostKind::DynamicFfi),
     }))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FieldSnapshot {
+    area: u16,
+    width: u16,
+    height: u16,
+    player: serde_json::Value,
+    next: usize,
+    cells: Vec<serde_json::Value>,
+    models: Vec<serde_json::Value>,
+}
+
+// Hold the host across all pages so playback cannot change the scene halfway through a read.
+// Routing each page through the generic console would also invalidate the frame cache per page.
+async fn field_snapshot(State(app): State<App>) -> Result<Json<FieldSnapshot>> {
+    blocking(move || {
+        let studio = app.studio.as_ref().filter(|s| s.engine_host_kind == EngineHostKind::DynamicFfi).ok_or(StatusCode::CONFLICT)?;
+        let mut host = studio.engine_host.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut fetch = |offset: usize| -> Result<FieldSnapshot> {
+            let page = host.exec_command(&format!("field_info {offset}")).map_err(|_| StatusCode::CONFLICT)?;
+            serde_json::from_str(&page).map_err(|_| StatusCode::BAD_GATEWAY)
+        };
+        let mut field = fetch(0)?;
+        while field.next != 0 {
+            if field.next != field.cells.len() + field.models.len() {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            let page = fetch(field.next)?;
+            if (page.area, page.width, page.height) != (field.area, field.width, field.height) || (page.next != 0 && page.next <= field.next) {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            field.cells.extend(page.cells);
+            field.models.extend(page.models);
+            field.next = page.next;
+        }
+        if field.cells.len() != usize::from(field.width) * usize::from(field.height) {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        Ok(Json(field))
+    })
+    .await
 }
 
 async fn capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
@@ -268,6 +380,9 @@ async fn capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
         let mut p = studio_routes::capabilities_payload(studio);
         p.disc_attached = app.disc.is_some() || app.config.disc_dir.is_some();
         p.static_ui = app.previews.is_some();
+        if app.config.read_only && studio.engine_host_kind == EngineHostKind::DynamicFfi {
+            p.binary_ws = false;
+        }
         p
     } else {
         CapabilitiesResponse {
@@ -331,6 +446,27 @@ fn apply_cors(response: &mut Response, origin: Option<&str>, allowlist: &[String
     }
 }
 
+fn reject_cross_origin_write(request: &Request, origin: Option<&str>, allowlist: &[String]) -> Option<Response> {
+    let headers = request.headers();
+    if !origin.is_some_and(|orig| is_allowed_cors_origin(orig, allowlist)) {
+        if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+            return Some(json_error(StatusCode::FORBIDDEN, "cross-site mutating request blocked"));
+        }
+        if let Some(orig) = origin
+            && !headers.get(header::HOST).and_then(|v| v.to_str().ok()).is_some_and(|host| origin_matches_host(orig, host))
+        {
+            return Some(json_error(StatusCode::FORBIDDEN, "origin mismatch on mutating request"));
+        }
+    }
+    if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let lower = ct.trim().to_ascii_lowercase();
+        if lower.starts_with("application/x-www-form-urlencoded") || lower.starts_with("text/html") {
+            return Some(json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported content-type for mutating API request"));
+        }
+    }
+    None
+}
+
 async fn api_guard(State(app): State<App>, request: Request, next: Next) -> Response {
     let origin = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
     if request.method() == Method::OPTIONS {
@@ -339,52 +475,24 @@ async fn api_guard(State(app): State<App>, request: Request, next: Next) -> Resp
         return resp;
     }
 
-    let is_mutating = !matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if is_mutating {
-        // 1) Defense-in-depth read-only mode (e.g. public previews deployment).
+    // The native frame socket also accepts editor commands after its GET upgrade.
+    let native_socket = request.uri().path() == "/studio/engine/ws" && app.studio.as_ref().is_some_and(|studio| studio.engine_host_kind == EngineHostKind::DynamicFfi);
+    if native_socket || !matches!(*request.method(), Method::GET | Method::HEAD) {
         if app.config.read_only {
             let mut resp = json_error(StatusCode::FORBIDDEN, "server is running in read-only mode");
             apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins);
             return resp;
         }
 
-        // 2) Optional bearer token authentication.
-        let mut bearer_authed = false;
         if let Some(expected) = app.config.auth_token.as_deref().filter(|t| !t.is_empty()) {
             let provided = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-            match provided {
-                Some(tok) if ct_eq(tok.as_bytes(), expected.as_bytes()) => {
-                    bearer_authed = true;
-                }
-                _ => {
-                    let mut resp = json_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
-                    apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins);
-                    return resp;
-                }
+            if !provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes())) {
+                let mut resp = json_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
+                apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins);
+                return resp;
             }
-        }
-
-        // 3) CSRF guard: Sec-Fetch-Site, Origin vs Host/CORS allowlist, and Content-Type.
-        if !bearer_authed {
-            let cors_ok = origin.as_deref().is_some_and(|orig| is_allowed_cors_origin(orig, &app.config.cors_origins));
-            if let Some(sfs) = request.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok())
-                && sfs.eq_ignore_ascii_case("cross-site")
-                && !cors_ok
-            {
-                return json_error(StatusCode::FORBIDDEN, "cross-site mutating request blocked");
-            }
-            if let Some(orig) = origin.as_deref() {
-                let host_ok = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).is_some_and(|h| origin_matches_host(orig, h));
-                if !host_ok && !cors_ok {
-                    return json_error(StatusCode::FORBIDDEN, "origin mismatch on mutating request");
-                }
-            }
-            if let Some(ct) = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-                let lower = ct.trim().to_ascii_lowercase();
-                if lower.starts_with("application/x-www-form-urlencoded") || lower.starts_with("text/html") {
-                    return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported content-type for mutating API request");
-                }
-            }
+        } else if let Some(rejection) = reject_cross_origin_write(&request, origin.as_deref(), &app.config.cors_origins) {
+            return rejection;
         }
     }
 

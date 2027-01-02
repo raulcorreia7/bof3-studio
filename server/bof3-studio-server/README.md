@@ -23,6 +23,64 @@ cargo run --locked -p bof3-studio-server -- \
 All flags are optional. With no arguments, the server binds to `127.0.0.1:8080`, reports healthy
 JSON on `/api/v1/health`, returns an empty VFS index, and returns `404` for disc endpoints.
 
+## Local native authoring
+
+On Unix, run a trusted editor host and matching game module alongside the browser player.
+Choose an empty workspace and keep the server on loopback. The editor loads native code into
+the server process. Only startup flags select the module and its data.
+
+```sh
+cargo build --locked --release -p bof3-studio-server --features editor-ffi
+target/release/bof3-studio-server \
+  --bind 127.0.0.1:8080 --workspace "$WORKSPACE" \
+  --previews-dir "$PREVIEWS" --engine-dir "$ENGINES" --default-engine openbof3 \
+  --editor-host "$EDITOR_HOST" --game-module "$GAME_MODULE" --editor-disc "$GAME_DATA"
+```
+
+`--editor-disc` accepts a directory, CUE or image. The editor SDK mounts it under
+`disc/`. This leaves HTTP disc, VFS and workspace overlay settings unchanged. Use
+`--editor-pack` alone for a standalone development pack or alongside `--editor-disc` to
+preview a mod with a `preview:`-capable SDK. Repeat `--editor-pack` for dependencies
+when using a disc. Only mount trusted packs, as their declared scripts can run in
+the editor. A module with built-in data can omit these flags. Explicit host or
+module failures stop startup. Leave the editor flags and `OPENBOF_EDITOR_HOST` unset
+for ordinary browser playback.
+
+Open `/studio/engine/` and check for **Live preview**. The editor requests a 640×360
+GPU frame at 30 Hz. **Preview settings** switches between the game and a diagnostic
+grid. **Pad** holds directions and actions over Play, Step and Replay. **Clear**
+releases them. Use `/play/` for the WebAssembly player. See the
+[Studio editing guide](https://github.com/raulcorreia7/bof3-previews#edit-a-field-in-bof3-studio)
+for area search, picking, transforms, mesh editing, comparison, undo, patch files and scripts.
+
+`GET /api/v1/health` includes `native_editor: true` only for writable native sessions.
+`--read-only` disables the native control socket and command writes. The browser
+WebSocket does not send bearer headers, so use an isolated loopback service without
+`--auth-token` for local live controls.
+
+- `POST /api/v1/studio/engine/field` takes an empty JSON object. The server reads
+  all `field_info` pages under one host lock. It returns the area, dimensions, player,
+  row-major cells and models together. Missing field data returns HTTP 409.
+- `POST /api/v1/studio/engine/command` accepts JSON such as `{"command":"status"}`.
+  Check the reply for `err:` even on HTTP 200. The modern module supports
+  `preview_area AREA`, `field_height X Z Y`, `field_model ID X Y Z YAW SCALE`,
+  `field_camera X Z` and `field_camera reset`. After the first rendered frame,
+  `field_pick U V` returns the model or tile under normalized viewport coordinates.
+  `field_project X Y Z [MODEL_ID]` projects the axes and visible bounds for handles.
+  `field_geometry ID [OFFSET]` returns the placement’s vertices and triangles.
+  Request pages at `next` until it reaches zero. The game numbers vertices from
+  zero and Studio shows them starting at one. Use `field_vertex ID VERTEX X Y Z`
+  for a world position, `field_vertex ID VERTEX local X Y Z` to replay a saved
+  edit in model space or `field_vertex ID VERTEX reset` to restore one point.
+- `POST /api/v1/studio/engine/field/mod` accepts a JSON object with `title` and
+  `patch` (the schema 1 field edit document). It returns a ready-to-mount ZIP
+  containing `pack.toml` and `field/edits.json`. Only an explicit `control_script`
+  string adds `scripts/control.luau`, which can run when mounted. Area and title determine the
+  pack ID. The server validates numeric edits and rejects unexpected fields.
+  The native module checks tile and mesh membership against the mounted game.
+  The total field edit budget for all mounted packs is 1 MiB.
+- `GET /api/v1/studio/engine/state?domain=world` reads the current field state.
+
 ## Docker Compose
 
 Copy `.env.example` to `.env` at the repository root and set `BOF3_DISC_PATH`, `BOF3_CUE_PATH`,
@@ -39,7 +97,7 @@ or manifests change while preview assets stay live over the read-only bind mount
 docker compose watch
 ```
 
-The server includes no authentication or TLS. Keep inputs private, use trusted preview and engine
+The server defaults to no authentication or TLS. An optional bearer token protects writes and native control sockets. Keep inputs private, use trusted preview and engine
 code, and front remote access with authenticated HTTPS. By default `docker compose up -d` binds
 `0.0.0.0:8765` and `[::]:8765` so LAN and Tailscale subnet clients can reach
 `http://<lan-ip>:8765/bof3-previews/`.
