@@ -12,7 +12,7 @@ FROM ${PREVIEWS_IMAGE} AS previews
 FROM ${ENHANCED_WASM_IMAGE} AS enhanced-wasm
 FROM ${OPENBOF3_WASM_IMAGE} AS openbof3-wasm
 
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates cmake git pkg-config \
@@ -26,7 +26,7 @@ COPY server/bof3-studio-server server/bof3-studio-server
 RUN cargo build --release -p bof3-studio-server --locked \
     && strip target/release/bof3-studio-server
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 LABEL org.opencontainers.image.title="bof3-studio-server" \
       org.opencontainers.image.description="Single-origin BOF3 Studio server bundling the previews workbench and WebAssembly engine shell" \
@@ -57,7 +57,7 @@ ENV BOF3_BIND="0.0.0.0:8765" \
     BOF3_DEFAULT_ENGINE="bof3-enhanced"
 
 USER 10001:10001
-EXPOSE 8765
+EXPOSE 8765 8083
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8765/api/v1/health"]

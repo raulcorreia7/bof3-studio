@@ -119,6 +119,7 @@ pub struct Config {
     pub workspace_dir: Option<PathBuf>,
     pub disc_dir: Option<PathBuf>,
     pub public_url: Option<String>,
+    pub public_site_url: Option<String>,
     pub site_name: Option<String>,
     pub cors_origins: Vec<String>,
     pub coop_coep: CoopCoepMode,
@@ -214,14 +215,32 @@ struct Server {
 type App = Arc<Server>;
 type Result<T> = std::result::Result<T, StatusCode>;
 
-pub fn router(mut config: Config) -> io::Result<Router> {
+#[derive(Clone, Copy)]
+pub(crate) struct PublicOrigin;
+
+pub struct DualRouters {
+    pub studio: Router,
+    pub public: Router,
+}
+
+struct OpenedServer {
+    app: App,
+    studio: Option<Arc<StudioState>>,
+    remaster: Option<Arc<remaster::RemasterState>>,
+    modpacks: Option<Arc<modpacks::ModpacksState>>,
+}
+
+const STUDIO_CORS_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const PUBLIC_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
+
+fn open_server(mut config: Config) -> io::Result<OpenedServer> {
     config.resolve_data_dir()?;
     let directory = |path: &Path| Dir::open_ambient_dir(path, cap_std::ambient_authority());
-    let remaster_state = remaster::RemasterState::open(config.remaster_work.as_deref(), config.remaster_out.as_deref())?;
-    let modpacks_state = modpacks::ModpacksState::open(config.modpacks_dir.as_deref())?;
+    let remaster = remaster::RemasterState::open(config.remaster_work.as_deref(), config.remaster_out.as_deref())?;
+    let modpacks = modpacks::ModpacksState::open(config.modpacks_dir.as_deref())?;
     let studio = config.open_studio()?;
     let cache_mb = config.cache_mb.unwrap_or(disc::DEFAULT_CACHE_MB);
-    let app = Server {
+    let app = Arc::new(Server {
         disc: config.disc.as_deref().map(|p| disc::Disc::open_with_cache_mb(p, cache_mb)).transpose()?.map(Arc::new),
         slices: config.slices_dir.as_deref().map(directory).transpose()?,
         mods: config.mods_dir.as_deref().map(directory).transpose()?,
@@ -230,12 +249,22 @@ pub fn router(mut config: Config) -> io::Result<Router> {
         private: config.private_dir.as_deref().map(directory).transpose()?,
         engines: config.engine_dir.as_deref().map(directory).transpose()?,
         studio: studio.clone(),
-        has_remaster: remaster_state.is_some(),
+        has_remaster: remaster.is_some(),
         zip_cache: assets::ZipIndexCache::default(),
         capture: Semaphore::new(1),
         config,
-    };
-    let app_arc = Arc::new(app);
+    });
+    Ok(OpenedServer { app, studio, remaster, modpacks })
+}
+
+fn static_compression() -> CompressionLayer<impl tower_http::compression::Predicate> {
+    CompressionLayer::new()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, ext: &axum::http::Extensions| status == StatusCode::OK && ext.get::<assets::Compressible>().is_some())
+}
+
+fn build_studio_router(opened: OpenedServer) -> Router {
+    let OpenedServer { app: app_arc, studio, remaster: remaster_state, modpacks: modpacks_state } = opened;
 
     // Content-Range describes the original asset bytes. Only entire VFS bodies negotiate coding.
     let compression = CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, _: &axum::http::Extensions| status == StatusCode::OK);
@@ -291,11 +320,7 @@ pub fn router(mut config: Config) -> io::Result<Router> {
         .route("/bof3-previews/private/{*path}", get(assets::private_preview))
         .route("/bof3-previews/{*path}", get(assets::preview))
         .route("/{*path}", get(assets::preview))
-        .layer(
-            CompressionLayer::new()
-                .quality(CompressionLevel::Fastest)
-                .compress_when(|status: StatusCode, _, _: &axum::http::HeaderMap, ext: &axum::http::Extensions| status == StatusCode::OK && ext.get::<assets::Compressible>().is_some()),
-        )
+        .layer(static_compression())
         .layer(middleware::from_fn(assets::revalidate))
         .with_state(Arc::clone(&app_arc))
         .nest("/api/v1", api);
@@ -305,7 +330,63 @@ pub fn router(mut config: Config) -> io::Result<Router> {
         root_router = root_router.merge(modpacks::root_get_router(mp_state)).merge(guarded_posts);
     }
 
-    Ok(root_router.layer(middleware::from_fn_with_state(app_arc, isolate)))
+    root_router.layer(middleware::from_fn_with_state(app_arc, isolate))
+}
+
+/// Builds a strictly read-only public router exposing only previews and public WASM engines.
+fn build_public_router(app: App) -> Router {
+    let public_api = Router::new()
+        .route("/health", get(public_health))
+        .route("/capabilities", get(public_capabilities))
+        .route("/engines", get(assets::engines))
+        .with_state(Arc::clone(&app))
+        .layer(middleware::from_fn(api_no_store))
+        .layer(middleware::from_fn_with_state(Arc::clone(&app), public_api_guard));
+
+    Router::new()
+        .route("/health", get(public_health))
+        .route("/engines/{*path}", get(assets::engine))
+        .route("/", get(assets::index))
+        .route("/p/{slug}", get(meta::preview_entity))
+        .route("/p/{slug}/", get(meta::preview_entity))
+        .route("/play", get(meta::play_page))
+        .route("/play/", get(meta::play_page))
+        .route("/bof3-previews/", get(assets::index))
+        // Shadow blocked prefixes before catch-alls so static files in previews_dir cannot leak them.
+        .route("/studio", get(assets::not_found))
+        .route("/studio/", get(assets::not_found))
+        .route("/studio/{*path}", get(assets::not_found))
+        .route("/bof3-previews/studio", get(assets::not_found))
+        .route("/bof3-previews/studio/", get(assets::not_found))
+        .route("/bof3-previews/studio/{*path}", get(assets::not_found))
+        .route("/bof3-previews/private", get(assets::not_found))
+        .route("/bof3-previews/private/", get(assets::not_found))
+        .route("/bof3-previews/private/{*path}", get(assets::not_found))
+        .route("/mix", get(assets::not_found))
+        .route("/mix/", get(assets::not_found))
+        .route("/mix/{*path}", get(assets::not_found))
+        .route("/preview/images.zip", get(assets::not_found))
+        .route("/bof3-previews/{*path}", get(assets::preview))
+        .route("/{*path}", get(assets::preview))
+        .layer(static_compression())
+        .layer(middleware::from_fn(assets::revalidate))
+        .with_state(Arc::clone(&app))
+        .nest("/api/v1", public_api)
+        .layer(axum::Extension(PublicOrigin))
+        .layer(middleware::from_fn(public_method_guard))
+        .layer(middleware::from_fn_with_state(app, isolate))
+}
+
+pub fn router(config: Config) -> io::Result<Router> {
+    open_server(config).map(build_studio_router)
+}
+
+/// Opens shared server state once and returns distinct private Studio and read-only public routers.
+pub fn dual_routers(config: Config) -> io::Result<DualRouters> {
+    let opened = open_server(config)?;
+    let public = build_public_router(Arc::clone(&opened.app));
+    let studio = build_studio_router(opened);
+    Ok(DualRouters { studio, public })
 }
 
 #[derive(serde::Serialize)]
@@ -331,6 +412,17 @@ async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
         mods: app.mods.is_some(),
         native_editor: !app.config.read_only && app.studio.as_ref().is_some_and(|s| s.engine_host_kind == EngineHostKind::DynamicFfi),
     }))
+}
+
+async fn public_health(State(app): State<App>) -> Result<Response> {
+    let default_engine = blocking({
+        let app = Arc::clone(&app);
+        move || assets::default_engine_name(&app)
+    })
+    .await?;
+    let engine_url = default_engine.as_ref().map(|_| "/engines/latest/".to_owned());
+    let payload = ServerHealth { base: HealthResponse { ok: true, disc: false, capture: false, studio: false, default_engine, engine_url }, slices: false, mods: false, native_editor: false };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -402,6 +494,10 @@ async fn capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
     Json(payload)
 }
 
+async fn public_capabilities(State(app): State<App>) -> Json<CapabilitiesResponse> {
+    Json(CapabilitiesResponse { schema: 1, studio: false, workspaces: Vec::new(), engine_backend: None, disc_attached: false, static_ui: app.previews.is_some(), binary_ws: false, sse_events: false })
+}
+
 async fn api_no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response.headers_mut().entry(header::CACHE_CONTROL).or_insert_with(|| HeaderValue::from_static("no-store"));
@@ -433,17 +529,40 @@ fn json_error(status: StatusCode, msg: &str) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": msg }))).into_response()
 }
 
-fn apply_cors(response: &mut Response, origin: Option<&str>, allowlist: &[String]) {
+fn apply_cors(response: &mut Response, origin: Option<&str>, allowlist: &[String], methods: &'static str) {
     if let Some(orig) = origin
         && is_allowed_cors_origin(orig, allowlist)
         && let Ok(val) = HeaderValue::from_str(orig)
     {
         let headers = response.headers_mut();
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
-        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(methods));
         headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, Authorization"));
         headers.append(header::VARY, HeaderValue::from_static("Origin"));
     }
+}
+
+async fn public_method_guard(request: Request, next: Next) -> Response {
+    match *request.method() {
+        Method::GET | Method::HEAD => next.run(request).await,
+        Method::OPTIONS => {
+            let path = request.uri().path();
+            if path == "/api/v1" || path.starts_with("/api/v1/") { next.run(request).await } else { (StatusCode::NO_CONTENT, [(header::ALLOW, PUBLIC_ALLOW_METHODS)]).into_response() }
+        }
+        _ => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, PUBLIC_ALLOW_METHODS), (header::CACHE_CONTROL, "no-store")]).into_response(),
+    }
+}
+
+async fn public_api_guard(State(app): State<App>, request: Request, next: Next) -> Response {
+    let origin = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    if request.method() == Method::OPTIONS {
+        let mut resp = (StatusCode::NO_CONTENT, [(header::ALLOW, PUBLIC_ALLOW_METHODS)]).into_response();
+        apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins, PUBLIC_ALLOW_METHODS);
+        return resp;
+    }
+    let mut response = next.run(request).await;
+    apply_cors(&mut response, origin.as_deref(), &app.config.cors_origins, PUBLIC_ALLOW_METHODS);
+    response
 }
 
 fn reject_cross_origin_write(request: &Request, origin: Option<&str>, allowlist: &[String]) -> Option<Response> {
@@ -471,7 +590,7 @@ async fn api_guard(State(app): State<App>, request: Request, next: Next) -> Resp
     let origin = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
     if request.method() == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins);
+        apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins, STUDIO_CORS_METHODS);
         return resp;
     }
 
@@ -480,7 +599,7 @@ async fn api_guard(State(app): State<App>, request: Request, next: Next) -> Resp
     if native_socket || !matches!(*request.method(), Method::GET | Method::HEAD) {
         if app.config.read_only {
             let mut resp = json_error(StatusCode::FORBIDDEN, "server is running in read-only mode");
-            apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins);
+            apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins, STUDIO_CORS_METHODS);
             return resp;
         }
 
@@ -488,7 +607,7 @@ async fn api_guard(State(app): State<App>, request: Request, next: Next) -> Resp
             let provided = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
             if !provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes())) {
                 let mut resp = json_error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token");
-                apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins);
+                apply_cors(&mut resp, origin.as_deref(), &app.config.cors_origins, STUDIO_CORS_METHODS);
                 return resp;
             }
         } else if let Some(rejection) = reject_cross_origin_write(&request, origin.as_deref(), &app.config.cors_origins) {
@@ -497,7 +616,7 @@ async fn api_guard(State(app): State<App>, request: Request, next: Next) -> Resp
     }
 
     let mut response = next.run(request).await;
-    apply_cors(&mut response, origin.as_deref(), &app.config.cors_origins);
+    apply_cors(&mut response, origin.as_deref(), &app.config.cors_origins, STUDIO_CORS_METHODS);
     response
 }
 

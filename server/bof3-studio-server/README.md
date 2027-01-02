@@ -23,6 +23,26 @@ cargo run --locked -p bof3-studio-server -- \
 All flags are optional. With no arguments, the server binds to `127.0.0.1:8080`, reports healthy
 JSON on `/api/v1/health`, returns an empty VFS index, and returns `404` for disc endpoints.
 
+## Dual-listener public previews mode
+
+Pass `--public-bind ADDR` (or `BOF3_PUBLIC_BIND`) alongside `--bind ADDR` (`BOF3_BIND`) to serve
+two isolated routers from one process and shared read-only directories:
+
+- `--bind` (private, behind reverse-proxy authentication): serves the full Studio workbench,
+  previews, WebAssembly engines, and any configured authoring, disc, slice, VFS, mod, remaster,
+  or modpack routes.
+- `--public-bind` (public edge): allows only `GET`, `HEAD`, and `OPTIONS`, mounts only previews
+  (`/`, `/p/{slug}/`, `/play/`, `/bof3-previews/{path}`), WebAssembly engines (`/engines/{path}`,
+  `/api/v1/engines`), `/health`, `/api/v1/health`, and `/api/v1/capabilities`, and returns
+  `studio: false`, `disc: false`, `capture: false`, `slices: false`, and `mods: false` on health
+  plus `studio: false` and empty workspaces on capabilities. Studio, private, authoring, disc,
+  slice, VFS, mod, remaster, and modpack paths are not mounted and are shadowed to `404` on
+  `GET`/`HEAD` (`405` on mutating methods).
+
+Set `--public-site-url URL` (`BOF3_PUBLIC_SITE_URL`) so public Open Graph canonical tags emit the
+public origin rather than `--public-url` (`BOF3_PUBLIC_URL`). When `--public-site-url` is omitted,
+the public listener derives its origin from `X-Forwarded-Proto` and `Host`.
+
 ## Local native authoring
 
 On Unix, run a trusted editor host and matching game module alongside the browser player.
