@@ -1,8 +1,8 @@
 //! Native Rust Axum provider for `--modpacks-dir` (`BOF3_MODPACKS_DIR`), retiring
 //! the server-side archive routes of `mods/studio/serve.py`:
 //! - `GET  /preview/images.zip?p=...` (bounded stored PNG batch archive)
-//! - `POST /mix`                      (reproducible multi-edition `.pk4` mix bundle)
-//! - `POST /mix/subset`               (binding or key-list texture subset `.pk4` bundle)
+//! - `POST /mix`                      (reproducible multi-edition `.zip` mix bundle, with `.pk4` read fallback)
+//! - `POST /mix/subset`               (binding or key-list texture subset `.zip` bundle, with `.pk4` read fallback)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Cursor, Read, Write};
@@ -235,7 +235,7 @@ fn load_catalog(root: &Dir, edition: &str) -> Result<BTreeMap<String, CatalogPac
     let mut rows = BTreeMap::new();
     let mut seen_keys = HashSet::new();
     for row in doc.packs {
-        let Some(rest) = row.file.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".pk4")) else {
+        let Some(rest) = row.file.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".zip").or_else(|| s.strip_suffix(".pk4"))) else {
             return Err(StatusCode::BAD_REQUEST);
         };
         if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
@@ -340,7 +340,19 @@ fn read_verified_pack(root: &Dir, edition: &str, row: &CatalogPackRow) -> Result
     Ok(data)
 }
 
-fn write_pk4_bytes(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+fn open_addon(root: &Dir, addon: &str) -> Result<std::fs::File> {
+    component(addon)?;
+    match open(root, &format!("addons/{addon}.zip")) {
+        Err(StatusCode::NOT_FOUND) => open(root, &format!("addons/{addon}.pk4")),
+        other => other,
+    }
+}
+
+fn canonical_zip_name(file: &str) -> String {
+    file.strip_suffix(".pk4").map_or_else(|| file.to_owned(), |stem| format!("{stem}.zip"))
+}
+
+fn write_zip_bytes(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
     if entries.len() > MAX_PACK_MEMBERS {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -361,7 +373,7 @@ fn write_pk4_bytes(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
-fn combine_pk4(primary_file: &str, sources: &[(String, Vec<u8>, HashSet<String>)]) -> Result<Vec<u8>> {
+fn combine_zip(primary_file: &str, sources: &[(String, Vec<u8>, HashSet<String>)]) -> Result<Vec<u8>> {
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (file_name, raw, keys) in sources {
         let mut archive = ZipArchive::new(Cursor::new(raw)).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -384,7 +396,7 @@ fn combine_pk4(primary_file: &str, sources: &[(String, Vec<u8>, HashSet<String>)
             }
         }
     }
-    write_pk4_bytes(&entries)
+    write_zip_bytes(&entries)
 }
 
 fn build_mix_zip(root: &Dir, recipe: &MixRecipe, recipe_json: &Value) -> Result<Vec<u8>> {
@@ -415,7 +427,7 @@ fn build_mix_zip(root: &Dir, recipe: &MixRecipe, recipe_json: &Value) -> Result<
 
     let mut staged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let (prof_row, prof_bytes) = ensure_source(base, &recipe.profile)?;
-    staged.insert(format!("mods/{}", prof_row.file), prof_bytes);
+    staged.insert(format!("mods/{}", canonical_zip_name(&prof_row.file)), prof_bytes);
 
     for part in &parts {
         let row = &base_rows[part];
@@ -430,7 +442,7 @@ fn build_mix_zip(root: &Dir, recipe: &MixRecipe, recipe_json: &Value) -> Result<
         if choices.len() == 1 {
             let only_ed = choices.keys().next().expect("non-empty").clone();
             let (src_row, src_bytes) = ensure_source(&only_ed, part)?;
-            staged.insert(format!("mods/{}", src_row.file), src_bytes);
+            staged.insert(format!("mods/{}", canonical_zip_name(&src_row.file)), src_bytes);
         } else {
             choices.entry(part_edition.to_owned()).or_default();
             let mut sources = Vec::with_capacity(choices.len());
@@ -445,18 +457,16 @@ fn build_mix_zip(root: &Dir, recipe: &MixRecipe, recipe_json: &Value) -> Result<
             if target_file.is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            let combined = combine_pk4(&target_file, &sources)?;
-            staged.insert(format!("mods/{target_file}"), combined);
+            let combined = combine_zip(&target_file, &sources)?;
+            staged.insert(format!("mods/{}", canonical_zip_name(&target_file)), combined);
         }
     }
 
     for addon in &recipe.addons {
-        component(addon)?;
-        let rel = format!("addons/{addon}.pk4");
-        let mut f = open(root, &rel)?;
+        let mut f = open_addon(root, addon)?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).map_err(status)?;
-        staged.insert(format!("mods/{addon}.pk4"), buf);
+        staged.insert(format!("mods/{addon}.zip"), buf);
     }
 
     let mounts: Vec<String> = staged.keys().filter_map(|k| Path::new(k).file_stem().and_then(|s| s.to_str())).map(|stem| format!("--mod {stem}")).collect();
@@ -598,7 +608,7 @@ fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
         "textures": tex_overrides,
     });
 
-    // Extract draw layers from verified source PK4s.
+    // Extract draw layers from verified source archives.
     let mut draws: Vec<(String, String, BTreeMap<String, Vec<u8>>)> = Vec::new();
     for (edition, ed_parts) in &owners {
         let table = if edition == base { base_rows.clone() } else { load_catalog(root, edition)? };
@@ -650,10 +660,10 @@ fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
         }
         *part_num += 1;
         let mod_id = format!("subset-{stem}-{stamp}-{:03}", *part_num);
-        let file_name = format!("{mod_id}.pk4");
+        let file_name = format!("{mod_id}.zip");
         let manifest = format!("api_version = 1\nid = \"{mod_id}\"\nname = \"Studio {stem} {}\"\ntextures = true\n", *part_num);
         entries.insert("mod.toml".to_owned(), manifest.into_bytes());
-        let pk4 = write_pk4_bytes(entries)?;
+        let pk4 = write_zip_bytes(entries)?;
         staged.push((format!("mods/{file_name}"), pk4));
         mounts.push(format!("--mod {mod_id}"));
         for (k, owner) in sources.iter() {
@@ -765,7 +775,7 @@ pub(crate) async fn field_mod(axum::Json(FieldMod { title, patch, control_script
             }
             entries.insert("scripts/control.luau".to_owned(), script.into_bytes());
         }
-        Ok(zip_download(&format!("{id}.zip"), write_pk4_bytes(&entries)?))
+        Ok(zip_download(&format!("{id}.zip"), write_zip_bytes(&entries)?))
     })
     .await
 }

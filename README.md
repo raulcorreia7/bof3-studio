@@ -44,7 +44,7 @@ Record the reads needed by the engine for that slice. Omit unused fields.
 ```json
 {
   "ranges": [{"lba": 12, "count": 2, "sector_size": 2352}, {"offset": 32, "length": 8}],
-  "assets": [{"pack": "example.pk4", "path": "ui/icon.png"}],
+  "assets": [{"pack": "example.zip", "path": "ui/icon.png"}],
   "state": "start.bof3snap"
 }
 ```
@@ -136,6 +136,6 @@ without being merged. That repository is unaffiliated with this project.
 
 ## License
 
-CC0-1.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+MITNC-1.0 (LicenseRef-MITNC-1.0). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 [Contributor workflow and engineering rules](CONTRIBUTING.md) · [Agent guide](AGENTS.md)

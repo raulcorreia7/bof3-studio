@@ -1184,12 +1184,12 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
     fs::write(mp.join("originals/a.png"), b"\x89PNG\r\n\x1a\naaaa").unwrap();
     fs::write(mp.join("originals/b.png"), b"\x89PNG\r\n\x1a\nbbbb").unwrap();
 
-    for (ed, tag_a, tag_b) in [("faithful", b"F-A".as_slice(), b"F-B".as_slice()), ("hd", b"H-A".as_slice(), b"H-B".as_slice())] {
+    for (ed, ext, tag_a, tag_b) in [("faithful", "zip", b"F-A".as_slice(), b"F-B".as_slice()), ("hd", "pk4", b"H-A".as_slice(), b"H-B".as_slice())] {
         let packs_dir = mp.join(format!("editions/{ed}/packs"));
         fs::create_dir_all(&packs_dir).unwrap();
-        let (p_bytes, p_sha) = write_test_pk4(&packs_dir.join(format!("{ed}-4x.pk4")), &[("mod.toml", format!("api_version = 1\nid = \"{ed}-4x\"\nprofile = \"4x\"\n").as_bytes())]);
+        let (p_bytes, p_sha) = write_test_pk4(&packs_dir.join(format!("{ed}-4x.{ext}")), &[("mod.toml", format!("api_version = 1\nid = \"{ed}-4x\"\nprofile = \"4x\"\n").as_bytes())]);
         let (a_bytes, a_sha) = write_test_pk4(
-            &packs_dir.join(format!("{ed}-areas-000.pk4")),
+            &packs_dir.join(format!("{ed}-areas-000.{ext}")),
             &[("mod.toml", format!("api_version = 1\nid = \"{ed}-areas-000\"\ntextures = true\n").as_bytes()), (&format!("media/render/{k1}.png"), tag_a), (&format!("media/render/{k2}.png"), tag_b)],
         );
         fs::write(
@@ -1198,14 +1198,17 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
                 "version": 1,
                 "scale": 4,
                 "packs": [
-                    { "file": format!("{ed}-4x.pk4"), "textures": [], "bytes": p_bytes, "sha256": p_sha },
-                    { "file": format!("{ed}-areas-000.pk4"), "textures": [k1, k2], "bytes": a_bytes, "sha256": a_sha }
+                    { "file": format!("{ed}-4x.{ext}"), "textures": [], "bytes": p_bytes, "sha256": p_sha },
+                    { "file": format!("{ed}-areas-000.{ext}"), "textures": [k1, k2], "bytes": a_bytes, "sha256": a_sha }
                 ]
             })
             .to_string(),
         )
         .unwrap();
     }
+    fs::create_dir_all(mp.join("addons")).unwrap();
+    write_test_pk4(&mp.join("addons/illustrated-items.zip"), &[("mod.toml", b"api_version = 1\nid = \"illustrated-items\"\n")]);
+    write_test_pk4(&mp.join("addons/faithful-items.pk4"), &[("mod.toml", b"api_version = 1\nid = \"faithful-items\"\n")]);
 
     fs::create_dir_all(mp.join("bindings")).unwrap();
     fs::write(
@@ -1241,6 +1244,7 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
         "edition": "faithful",
         "profile": "4x",
         "groups": ["areas"],
+        "addons": ["illustrated-items"],
         "textures": { k2: "hd" }
     });
     let mix_resp =
@@ -1252,29 +1256,21 @@ async fn modpacks_preview_zip_mix_subset_and_guards() {
     assert!(mix_zip.by_name("README.txt").is_ok());
     assert!(mix_zip.by_name("recipe.json").is_ok());
     assert!(mix_zip.by_name("SHA256SUMS.txt").is_ok());
-    let mut combined_pk4 = Vec::new();
-    std::io::Read::read_to_end(&mut mix_zip.by_name("mods/faithful-areas-000.pk4").unwrap(), &mut combined_pk4).unwrap();
-    let mut pk4_zip = zip::ZipArchive::new(std::io::Cursor::new(&combined_pk4)).unwrap();
+    assert!(mix_zip.file_names().all(|name| !name.unwrap().ends_with(".pk4")), "mix output must emit canonical .zip archives");
+    assert!(mix_zip.by_name("mods/faithful-4x.zip").is_ok());
+    assert!(mix_zip.by_name("mods/illustrated-items.zip").is_ok());
+    let mut combined_zip = Vec::new();
+    std::io::Read::read_to_end(&mut mix_zip.by_name("mods/faithful-areas-000.zip").unwrap(), &mut combined_zip).unwrap();
+    let mut pack_zip = zip::ZipArchive::new(std::io::Cursor::new(&combined_zip)).unwrap();
     let mut got_k1 = Vec::new();
     let mut got_k2 = Vec::new();
-    std::io::Read::read_to_end(&mut pk4_zip.by_name(&format!("media/render/{k1}.png")).unwrap(), &mut got_k1).unwrap();
-    std::io::Read::read_to_end(&mut pk4_zip.by_name(&format!("media/render/{k2}.png")).unwrap(), &mut got_k2).unwrap();
+    std::io::Read::read_to_end(&mut pack_zip.by_name(&format!("media/render/{k1}.png")).unwrap(), &mut got_k1).unwrap();
+    std::io::Read::read_to_end(&mut pack_zip.by_name(&format!("media/render/{k2}.png")).unwrap(), &mut got_k2).unwrap();
     assert_eq!(got_k1, b"F-A");
     assert_eq!(got_k2, b"H-B");
 
-    for payload in [json!({ "id": "area:area000", "recipe": mix_recipe }), json!({ "keys": [k2], "recipe": mix_recipe })] {
-        let sub_resp = app
-            .clone()
-            .oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix/subset").header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(sub_resp.status(), StatusCode::OK);
-        let sub_bytes = bytes(sub_resp).await;
-        let mut sub_zip = zip::ZipArchive::new(std::io::Cursor::new(sub_bytes.as_ref())).unwrap();
-        assert!(sub_zip.by_name("selection.json").is_ok());
-        assert!(sub_zip.by_name("recipe.json").is_ok());
-        assert!(sub_zip.by_name("README.txt").is_ok());
-    }
+    assert_legacy_pk4_mix_emits_zip(&app).await;
+    assert_subset_emits_zip(&app, &mix_recipe, k2).await;
 
     let ro_app = router(Config { modpacks_dir: Some(mp.to_owned()), read_only: true, ..Config::default() }).unwrap();
     for uri in ["/api/v1/modpacks/mix", "/mix", "/api/v1/modpacks/mix/subset", "/mix/subset"] {
@@ -1671,4 +1667,99 @@ async fn dual_routers_isolate_public_previews_from_studio_and_private_routes() {
     let fallback_html = String::from_utf8(bytes(send(&fallback_public, req).await).await.to_vec()).unwrap();
     assert!(fallback_html.contains("https://previews.bof3.example/p/demo/"));
     assert!(!fallback_html.contains("studio.lab.example"));
+}
+
+async fn assert_legacy_pk4_mix_emits_zip(app: &Router) {
+    let legacy_recipe = json!({
+        "version": 1,
+        "edition": "hd",
+        "profile": "4x",
+        "groups": ["areas"],
+        "addons": ["faithful-items"]
+    });
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix").header("content-type", "application/json").body(Body::from(legacy_recipe.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = bytes(resp).await;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw.as_ref())).unwrap();
+    assert!(zip.file_names().all(|name| !name.unwrap().ends_with(".pk4")), "legacy .pk4 mix output must emit canonical .zip");
+    for entry in ["mods/hd-4x.zip", "mods/hd-areas-000.zip", "mods/faithful-items.zip"] {
+        assert!(zip.by_name(entry).is_ok(), "missing {entry}");
+    }
+}
+
+async fn assert_subset_emits_zip(app: &Router, mix_recipe: &Value, k2: &str) {
+    for payload in [json!({ "id": "area:area000", "recipe": mix_recipe }), json!({ "keys": [k2], "recipe": mix_recipe })] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix/subset").header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = bytes(resp).await;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw.as_ref())).unwrap();
+        for entry in ["selection.json", "recipe.json", "README.txt"] {
+            assert!(zip.by_name(entry).is_ok(), "missing {entry}");
+        }
+        assert!(
+            zip.file_names().any(|name| {
+                let name = name.unwrap();
+                name.starts_with("mods/subset-") && name.ends_with(".zip")
+            }),
+            "subset output must emit canonical .zip"
+        );
+        assert!(zip.file_names().all(|name| !name.unwrap().ends_with(".pk4")), "subset output must not emit .pk4");
+    }
+}
+
+#[tokio::test]
+async fn mods_prefer_zip_primary_with_transparent_pk4_fallback() {
+    let (_root, work, out) = remaster_fixture();
+    let mods = out.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    write_test_pk4(&mods.join("alpha.zip"), &[("a", b"zip-data")]);
+    write_test_pk4(&mods.join("legacy.pk4"), &[("a", b"pk4-data")]);
+    fs::write(
+        mods.join("catalog.toml"),
+        "schema = 1\nversion = 1\n[[packs]]\nid = \"alpha\"\nname = \"Alpha\"\nversion = \"1\"\ncategory = \"mod\"\nurl = \"alpha\"\n[[packs]]\nid = \"legacy\"\nname = \"Legacy\"\nversion = \"1\"\ncategory = \"mod\"\nurl = \"legacy\"\n[[packs]]\nid = \"absent\"\nname = \"Absent\"\nversion = \"1\"\ncategory = \"mod\"\nurl = \"absent\"\n",
+    )
+    .unwrap();
+
+    let t4 = out.join("t4-packages");
+    let zip_pkg = t4.join("modern.zip");
+    let pk4_pkg = t4.join("compat.pk4");
+    let (zip_bytes, zip_sha) = write_test_pk4(&zip_pkg, &[("mod.toml", b"id = \"modern\"\n")]);
+    let (pk4_bytes, pk4_sha) = write_test_pk4(&pk4_pkg, &[("mod.toml", b"id = \"compat\"\n")]);
+    fs::write(
+        t4.join("packages.json"),
+        json!({
+            "packs": [
+                { "zip_path": zip_pkg.to_string_lossy(), "bytes": zip_bytes, "sha256": zip_sha },
+                { "pk4_path": pk4_pkg.to_string_lossy(), "bytes": pk4_bytes, "sha256": pk4_sha }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app = router(Config { mods_dir: Some(mods), remaster_work: Some(work), remaster_out: Some(out), ..Config::default() }).unwrap();
+
+    assert_eq!(json_body(&app, "/api/v1/mods/list").await, json!({ "packs": ["alpha.zip", "legacy.pk4"] }));
+    let catalog = json_body(&app, "/api/v1/mods/catalog").await;
+    let packs = catalog["packs"].as_array().unwrap();
+    assert_eq!(packs.iter().find(|p| p["id"] == "alpha").unwrap()["installed"], true);
+    assert_eq!(packs.iter().find(|p| p["id"] == "legacy").unwrap()["installed"], true);
+    assert_eq!(packs.iter().find(|p| p["id"] == "absent").unwrap()["installed"], false);
+
+    assert_eq!(bytes(get(&app, "/api/v1/mods/alpha.zip/a").await).await, "zip-data");
+    assert_eq!(bytes(get(&app, "/api/v1/mods/legacy.pk4/a").await).await, "pk4-data");
+    assert_eq!(bytes(get(&app, "/api/v1/vfs/alpha.zip/a").await).await, "zip-data");
+    assert_eq!(bytes(get(&app, "/api/v1/vfs/legacy.pk4/a").await).await, "pk4-data");
+
+    let remaster_idx = json_body(&app, "/api/v1/remaster/index").await;
+    let names: Vec<&str> = remaster_idx["summary"]["t4"]["packs"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["modern.zip", "compat.pk4"]);
 }
