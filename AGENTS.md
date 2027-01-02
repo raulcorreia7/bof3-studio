@@ -2,11 +2,11 @@
 
 `bof3-studio` is a single-crate Rust workspace (edition 2024, MSRV 1.100, MITNC-1.0) containing the
 unified Axum HTTP/WebSocket streaming, preview, and Studio authoring server. Read [README.md](README.md),
-[CONTRIBUTING.md](CONTRIBUTING.md), and [server/bof3-studio-server/README.md](server/bof3-studio-server/README.md).
+[CONTRIBUTING.md](CONTRIBUTING.md), and [docs/server.md](docs/server.md).
 
 ## Scope and architecture
 
-- `server/bof3-studio-server` owns `/api/v1/health`, `/api/v1/capabilities`, `/api/v1/studio/*`
+- The root `bof3-studio-server` crate (`src/`, `tests/`, `Dockerfile`) owns `/api/v1/health`, `/api/v1/capabilities`, `/api/v1/studio/*`
   (including `/api/v1/studio/engine/ws` binary `B3FR` frames and `/api/v1/studio/engine/events`
   SSE via `bof3-studio-core`), `/api/v1/disc/{info,range,bin}`, `/api/v1/vfs/{index,file}`,
   `/api/v1/engines`, `/engines/latest/`, `/api/v1/mods/{list,pack/path}`,
@@ -88,7 +88,7 @@ unified Axum HTTP/WebSocket streaming, preview, and Studio authoring server. Rea
   `main` directly, and remove the worktree after merge.
 - Iterate with `blaze check`, `blaze test`, and `blaze build`. Before finishing run `make check`
   (`cargo fmt --all --check`, clippy `-D warnings` across `--workspace --all-targets --locked`,
-  `cargo deny --locked check`, `python3 tools/check-layers.py`, workspace tests) and
+  `cargo deny --locked check`, workspace tests) and
   `cargo build --release --locked` (`cargo test --release` for release behavior). Retail tests
   skip without `BOF3_DISC_DIR` or `BOF3_DISC_IMAGE`; `make check-retail` fails on skips.
 - Shift left with `ripwire --quality-delta`; prefer consolidated PRs over micro-PRs, allow
