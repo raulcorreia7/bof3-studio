@@ -66,11 +66,12 @@ and overlapping reads and preserves gaps. It relies on the author's dependency l
 - Fetch `GET /api/v1/slices/intro/state` only when declared. Place the local snapshot or
   setup file beside the manifest. The server retains no per-player state.
 - Fetch individual assets at `GET /api/v1/mods/{pack}/{path}`. `GET /api/v1/mods/list`
-  returns `packs` with directory names and complete ZIP and PK4 filenames. Stored and
-  Deflate entries stream without extraction. Encode each URL component separately.
+  returns `packs` with directory names and canonical `.zip` filenames (with edge-only `.pk4`
+  read fallback). Stored and Deflate entries stream without extraction. Encode each URL
+  component separately.
 - `GET /api/v1/vfs/index` lists `files` with `path` and `size` in bytes from `--vfs-dir`
-  (supporting flat files, nested directories such as `emi/bin/test.emi/1`, and ZIP/PK4
-  packs) or falls back to `--mods-dir`. Fetch bytes at `GET /api/v1/vfs/{path}` or
+  (supporting flat files, nested directories such as `emi/bin/test.emi/1`, and `.zip` packs
+  with edge-only `.pk4` read fallback) or falls back to `--mods-dir`. Fetch bytes at `GET /api/v1/vfs/{path}` or
   `GET /api/v1/vfs/file/{path}` (or the equivalent mods URL for packs). All accept a single
   optional Range. Deflate reads decode and discard the prefix locally. Slice playback can
   skip the full index and use just the manifest.

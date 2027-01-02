@@ -3,13 +3,14 @@ mod disc;
 mod meta;
 mod modpacks;
 mod mods;
+mod preview;
 mod remaster;
 mod slices;
 
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -206,6 +207,8 @@ struct Server {
     previews: Option<Dir>,
     private: Option<Dir>,
     engines: Option<Dir>,
+    studio_engine: RwLock<Option<String>>,
+    engines_cache: RwLock<Option<assets::CachedEngines>>,
     studio: Option<Arc<StudioState>>,
     has_remaster: bool,
     zip_cache: assets::ZipIndexCache,
@@ -248,6 +251,8 @@ fn open_server(mut config: Config) -> io::Result<OpenedServer> {
         previews: config.previews_dir.as_deref().map(directory).transpose()?,
         private: config.private_dir.as_deref().map(directory).transpose()?,
         engines: config.engine_dir.as_deref().map(directory).transpose()?,
+        studio_engine: RwLock::new(config.default_engine.clone()),
+        engines_cache: RwLock::new(None),
         studio: studio.clone(),
         has_remaster: remaster.is_some(),
         zip_cache: assets::ZipIndexCache::default(),
@@ -279,6 +284,9 @@ fn build_studio_router(opened: OpenedServer) -> Router {
         .route("/slices/{id}/manifest", get(slices::manifest))
         .route("/slices/{id}/state", get(slices::state))
         .merge(vfs)
+        .route("/studio/engine/views", get(preview::views))
+        .route("/studio/engine/preview", post(preview::apply_preview))
+        .route("/studio/engine/select", post(preview::select_engine))
         .route("/studio/engine/field", post(field_snapshot).layer(CompressionLayer::new().quality(CompressionLevel::Fastest)))
         .route("/studio/engine/field/mod", post(modpacks::field_mod))
         .route("/mods/list", get(assets::packs))
@@ -400,11 +408,7 @@ struct ServerHealth {
 }
 
 async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
-    let default_engine = blocking({
-        let app = Arc::clone(&app);
-        move || assets::default_engine_name(&app)
-    })
-    .await?;
+    let default_engine = assets::active_engine_name(&app, false)?;
     let engine_url = default_engine.as_ref().map(|_| "/engines/latest/".to_owned());
     Ok(Json(ServerHealth {
         base: HealthResponse { ok: true, disc: app.disc.is_some(), capture: app.config.engine_bin.is_some(), studio: app.studio.is_some(), default_engine, engine_url },
@@ -415,11 +419,7 @@ async fn health(State(app): State<App>) -> Result<Json<ServerHealth>> {
 }
 
 async fn public_health(State(app): State<App>) -> Result<Response> {
-    let default_engine = blocking({
-        let app = Arc::clone(&app);
-        move || assets::default_engine_name(&app)
-    })
-    .await?;
+    let default_engine = assets::active_engine_name(&app, true)?;
     let engine_url = default_engine.as_ref().map(|_| "/engines/latest/".to_owned());
     let payload = ServerHealth { base: HealthResponse { ok: true, disc: false, capture: false, studio: false, default_engine, engine_url }, slices: false, mods: false, native_editor: false };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response())

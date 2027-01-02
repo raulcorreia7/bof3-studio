@@ -663,8 +663,8 @@ fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
         let file_name = format!("{mod_id}.zip");
         let manifest = format!("api_version = 1\nid = \"{mod_id}\"\nname = \"Studio {stem} {}\"\ntextures = true\n", *part_num);
         entries.insert("mod.toml".to_owned(), manifest.into_bytes());
-        let pk4 = write_zip_bytes(entries)?;
-        staged.push((format!("mods/{file_name}"), pk4));
+        let archive = write_zip_bytes(entries)?;
+        staged.push((format!("mods/{file_name}"), archive));
         mounts.push(format!("--mod {mod_id}"));
         for (k, owner) in sources.iter() {
             keys_meta.insert(k.clone(), json!({ "owner": owner, "pack": file_name }));
@@ -700,9 +700,9 @@ fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
     {
         let mut zip = ZipWriter::new(&mut cursor);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        for (name, pk4) in &staged_packs {
+        for (name, archive) in &staged_packs {
             zip.start_file(name, opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            zip.write_all(pk4).map_err(status)?;
+            zip.write_all(archive).map_err(status)?;
         }
         zip.start_file("selection.json", opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         zip.write_all(selection_str.as_bytes()).map_err(status)?;

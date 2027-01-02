@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::num::NonZeroUsize;
@@ -23,54 +23,99 @@ const BLOCK: u64 = 64 * 1024;
 const CACHE_SHARDS: usize = 16;
 pub(crate) const DEFAULT_CACHE_MB: usize = 64;
 
-struct SieveEntry {
+struct SieveNode {
     base: u64,
     data: Bytes,
     visited: AtomicBool,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
+/// O(1) indexed intrusive-arena SIEVE cache shard with zero element shifting on eviction.
 struct SieveShard {
-    entries: VecDeque<SieveEntry>,
-    capacity: usize,
+    nodes: Vec<SieveNode>,
+    index: HashMap<u64, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     hand: Option<usize>,
+    free: Vec<usize>,
+    capacity: usize,
 }
 
 impl SieveShard {
     fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
-        Self { entries: VecDeque::with_capacity(cap.min(64)), capacity: cap, hand: None }
+        Self { nodes: Vec::with_capacity(cap.min(64)), index: HashMap::with_capacity(cap.min(64)), head: None, tail: None, hand: None, free: Vec::new(), capacity: cap }
     }
 
     fn get(&self, base: u64) -> Option<Bytes> {
-        for entry in &self.entries {
-            if entry.base == base {
-                entry.visited.store(true, Ordering::Relaxed);
-                return Some(entry.data.clone());
+        let &slot = self.index.get(&base)?;
+        let node = &self.nodes[slot];
+        node.visited.store(true, Ordering::Relaxed);
+        Some(node.data.clone())
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let prev = self.nodes[slot].prev;
+        let next = self.nodes[slot].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[slot].prev = None;
+        self.nodes[slot].next = None;
+    }
+
+    fn push_head(&mut self, slot: usize) {
+        self.nodes[slot].prev = None;
+        self.nodes[slot].next = self.head;
+        match self.head {
+            Some(old) => self.nodes[old].prev = Some(slot),
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    fn evict_one(&mut self) {
+        let mut cur = self.hand.or(self.tail);
+        while let Some(slot) = cur {
+            if self.nodes[slot].visited.swap(false, Ordering::Relaxed) {
+                cur = self.nodes[slot].prev.or(self.tail);
+            } else {
+                self.hand = self.nodes[slot].prev;
+                let base = self.nodes[slot].base;
+                self.unlink(slot);
+                self.index.remove(&base);
+                self.nodes[slot].data = Bytes::new();
+                self.free.push(slot);
+                return;
             }
         }
-        None
     }
 
     fn insert(&mut self, base: u64, data: Bytes) {
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.base == base) {
-            entry.data = data;
-            entry.visited.store(true, Ordering::Relaxed);
+        if let Some(&slot) = self.index.get(&base) {
+            self.nodes[slot].data = data;
+            self.nodes[slot].visited.store(true, Ordering::Relaxed);
             return;
         }
-        if self.entries.len() >= self.capacity {
-            let len = self.entries.len();
-            let mut idx = self.hand.filter(|&i| i < len).unwrap_or(len - 1);
-            loop {
-                if self.entries[idx].visited.swap(false, Ordering::Relaxed) {
-                    idx = if idx == 0 { len - 1 } else { idx - 1 };
-                } else {
-                    self.entries.remove(idx);
-                    self.hand = if idx == 0 { None } else { Some(idx) };
-                    break;
-                }
-            }
+        if self.index.len() >= self.capacity {
+            self.evict_one();
         }
-        self.entries.push_front(SieveEntry { base, data, visited: AtomicBool::new(false) });
+        let slot = if let Some(reused) = self.free.pop() {
+            self.nodes[reused] = SieveNode { base, data, visited: AtomicBool::new(false), prev: None, next: None };
+            reused
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(SieveNode { base, data, visited: AtomicBool::new(false), prev: None, next: None });
+            idx
+        };
+        self.push_head(slot);
+        self.index.insert(base, slot);
     }
 }
 
@@ -131,13 +176,13 @@ pub(crate) struct Disc {
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
 
 #[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         match file.seek_read(buf, offset) {
@@ -154,11 +199,6 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
 }
 
 impl Disc {
-    #[allow(dead_code)]
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        Self::open_with_cache_mb(path, DEFAULT_CACHE_MB)
-    }
-
     pub(crate) fn open_with_cache_mb(path: &Path, cache_mb: usize) -> io::Result<Self> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
@@ -291,17 +331,15 @@ pub(crate) fn single_range(headers: &HeaderMap, len: u64) -> Option<RangeInclusi
     parse_range_header_with_max_ranges(value, NonZeroUsize::MIN).ok()?.validate(len).ok()?.pop()
 }
 
-async fn mounted(app: &App) -> Result<Arc<Disc>> {
+fn mounted(app: &App) -> Result<Arc<Disc>> {
     let disc = app.disc.clone().ok_or(StatusCode::NOT_FOUND)?;
-    crate::blocking(move || {
-        disc.verify_unchanged().map_err(|_| StatusCode::CONFLICT)?;
-        Ok(disc)
-    })
-    .await
+    // Open-fd fstat completes inline in nanoseconds without a spawn_blocking hop.
+    disc.verify_unchanged().map_err(|_| StatusCode::CONFLICT)?;
+    Ok(disc)
 }
 
 pub(crate) async fn info(State(app): State<App>) -> Result<axum::Json<serde_json::Value>> {
-    let disc = mounted(&app).await?;
+    let disc = mounted(&app)?;
     let mut headers = HeaderMap::new();
     headers.typed_insert(disc.tag.clone());
     Ok(axum::Json(serde_json::json!({
@@ -314,7 +352,7 @@ pub(crate) async fn info(State(app): State<App>) -> Result<axum::Json<serde_json
 }
 
 pub(crate) async fn range(State(app): State<App>, method: Method, headers: HeaderMap) -> Result<Response> {
-    let disc = mounted(&app).await?;
+    let disc = mounted(&app)?;
     let mut out = HeaderMap::new();
     out.typed_insert(AcceptRanges::bytes());
     out.typed_insert(disc.tag.clone());
@@ -341,4 +379,39 @@ pub(crate) async fn range(State(app): State<App>, method: Method, headers: Heade
     out.typed_insert(ContentRange::bytes(range.clone(), disc.len).expect("validated byte range"));
     out.typed_insert(headers::ContentType::octet_stream());
     Ok((StatusCode::PARTIAL_CONTENT, out, disc.body(range)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sieve_shard_second_chance_eviction_and_overwrite() {
+        let mut shard = SieveShard::new(3);
+        shard.insert(0, Bytes::from_static(b"a"));
+        shard.insert(BLOCK, Bytes::from_static(b"b"));
+        shard.insert(BLOCK * 2, Bytes::from_static(b"c"));
+
+        // Mark oldest block visited so SIEVE retains it and evicts block 1.
+        assert_eq!(shard.get(0).as_deref(), Some(b"a".as_slice()));
+        shard.insert(BLOCK * 3, Bytes::from_static(b"d"));
+        assert_eq!(shard.get(0).as_deref(), Some(b"a".as_slice()));
+        assert_eq!(shard.get(BLOCK), None);
+        assert_eq!(shard.get(BLOCK * 2).as_deref(), Some(b"c".as_slice()));
+        assert_eq!(shard.get(BLOCK * 3).as_deref(), Some(b"d".as_slice()));
+
+        // Overwriting an existing key updates payload in place without evicting neighbors.
+        shard.insert(BLOCK * 2, Bytes::from_static(b"c2"));
+        assert_eq!(shard.get(BLOCK * 2).as_deref(), Some(b"c2".as_slice()));
+        assert_eq!(shard.index.len(), 3);
+        assert!(shard.free.is_empty());
+
+        // Single-slot shard handles eviction and replacement without panicking.
+        let mut tiny = SieveShard::new(1);
+        tiny.insert(0, Bytes::from_static(b"x"));
+        assert_eq!(tiny.get(0).as_deref(), Some(b"x".as_slice()));
+        tiny.insert(BLOCK, Bytes::from_static(b"y"));
+        assert_eq!(tiny.get(0), None);
+        assert_eq!(tiny.get(BLOCK).as_deref(), Some(b"y".as_slice()));
+    }
 }

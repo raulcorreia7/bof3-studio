@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: server/bof3-studio-server/Dockerfile
+      args:
+        CARGO_FEATURES: "${BOF3_CARGO_FEATURES:-}"
     restart: unless-stopped
     init: true
     user: "${BOF3_UID:-10001}:${BOF3_GID:-10001}"
@@ -10,15 +12,18 @@ services:
       - "${BOF3_PORT:-8765}:8765"
     environment:
       BOF3_BIND: "0.0.0.0:8765"
+      BOF3_PUBLIC_BIND: "${BOF3_PUBLIC_BIND:-}"
       BOF3_DATA_DIR: "/data"
       BOF3_DEFAULT_ENGINE: "${BOF3_DEFAULT_ENGINE:-bof3-enhanced}"
       BOF3_CACHE_MB: "${BOF3_CACHE_MB:-64}"
       BOF3_READ_ONLY: "${BOF3_READ_ONLY:-false}"
       BOF3_PUBLIC_URL: "${BOF3_PUBLIC_URL:-}"
+      BOF3_PUBLIC_SITE_URL: "${BOF3_PUBLIC_SITE_URL:-}"
       BOF3_SITE_NAME: "${BOF3_SITE_NAME:-BOF3 Studio & Previews}"
       BOF3_CORS_ORIGINS: "${BOF3_CORS_ORIGINS:-}"
       BOF3_COOP_COEP: "${BOF3_COOP_COEP:-auto}"
       BOF3_AUTH_TOKEN: "${BOF3_AUTH_TOKEN:-}"
+      BOF3_ALLOW_REMOTE_EDITOR: "${BOF3_ALLOW_REMOTE_EDITOR:-false}"
       BOF3_MOD_CATALOG_URL: "${BOF3_MOD_CATALOG_URL:-}"
     volumes:
       - "${BOF3_DATA_DIR:-./data}:/data"

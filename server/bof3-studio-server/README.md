@@ -76,7 +76,25 @@ for area search, picking, transforms, mesh editing, comparison, undo, patch file
 `GET /api/v1/health` includes `native_editor: true` only for writable native sessions.
 `--read-only` disables the native control socket and command writes. The browser
 WebSocket does not send bearer headers, so use an isolated loopback service without
-`--auth-token` for local live controls.
+`--auth-token` for local live controls. In container builds, `CARGO_FEATURES` defaults
+to empty for a slim public-safe image; pass `--build-arg CARGO_FEATURES=editor-ffi` to
+compile native editor support. Non-loopback `--bind` rejects `--editor-host` by default;
+for trusted reverse-proxy deployments behind Authelia, `--allow-remote-editor`
+(`BOF3_ALLOW_REMOTE_EDITOR=true`) opts in only when paired with a non-empty
+`--auth-token` (`BOF3_AUTH_TOKEN`), and native authoring routes remain excluded from
+`--public-bind`.
+
+- `GET /api/v1/studio/engine/views`: returns the 10 OpenBOF3 preview view descriptors
+  (`field`, `battle`, `spells`, `camp`, `dialogue`, `fishing`, `fairy_village`,
+  `dragon_forms`, `shaders_mods`, `menus_ui`), installed WASM engines, active Studio
+  engine, backend kind, play mode, metrics, and the 12 supported state domains.
+- `POST /api/v1/studio/engine/select`: accepts `{"engine":"openbof3"}` to switch the
+  active Studio engine (`/engines/latest/` and `/api/v1/health` on `--bind`) between
+  installed runtimes without changing `--public-bind`.
+- `POST /api/v1/studio/engine/preview`: validates view, area, encounter, boss, spell,
+  caster, camera offset, lighting/shadow toggles, state domain/patch, asset reload, and
+  play mode, then dispatches native `DevBridge` commands when `dynamic_ffi` is active or
+  structured `load_scene` / state patches on mock and external hosts.
 
 - `POST /api/v1/studio/engine/field` takes an empty JSON object. The server reads
   all `field_info` pages under one host lock. It returns the area, dimensions, player,
@@ -146,7 +164,7 @@ in front of the server (for example `tailscale serve --bg 8765` or a reverse pro
 - `GET /` and `GET /{path}`: serves `index.html` and static assets from `--previews-dir`.
 - `GET` and `HEAD /bof3-previews/private/{path}`: serves direct files from `--private-dir` with byte-range streaming and `Cache-Control: private, no-store` (no directory listing and excluded from `/api/v1/*`).
 
-Prebuilt container images are published to `ghcr.io/raulcorreia7/bof3-studio-server:latest` with the public previews UI (`/opt/bof3-studio/previews`) and public WebAssembly engine shell (`/opt/bof3-studio/engines/bof3-enhanced`) pre-bundled and zero retail files included.
+Prebuilt container images are published to `ghcr.io/raulcorreia7/bof3-studio-server:latest` with the public previews UI (`/opt/bof3-studio/previews`), `bof3-enhanced` (`/opt/bof3-studio/engines/bof3-enhanced`), and optional `openbof3` (`/opt/bof3-studio/engines/openbof3` when `OPENBOF3_WASM_IMAGE` is set) pre-bundled and zero retail files included.
 
 ### Disc metadata and byte-range streaming
 
@@ -156,7 +174,7 @@ Used by both Studio web previews and native HTTP disc clients (`--disc-url`).
   `sector_size` defaults to `2352`. Omitted `--serial` and `--cue` values are empty strings.
   `etag` is a quoted strong validator generated per mount.
 - `GET` and `HEAD /api/v1/disc/range` and alias `GET` and `HEAD /api/v1/disc/bin`:
-  serve the exact same handler over a single immutable file handle using concurrent positional `pread` backed by a 128-block 8 MiB sharded SIEVE cache.
+  serve the exact same handler over a single immutable file handle using concurrent positional `pread` backed by a 64 MiB default (configurable via `--cache-mb`) sharded O(1) SIEVE cache.
   - `HEAD`: returns `200 OK` with `Content-Length`, `ETag`, and `Accept-Ranges: bytes`.
   - `Range: bytes=first-last`: requires a single valid byte range and returns `206 Partial Content` with exact `Content-Range`, `Content-Length`, `ETag`, `Accept-Ranges: bytes`, and `Content-Type: application/octet-stream`.
   - Missing, malformed, out-of-bounds, or multi-range headers return `416 Range Not Satisfiable` with `Content-Range: bytes */<total_bytes>`. The server never falls back to a full `200 OK` image transfer.
@@ -170,15 +188,15 @@ Used by both Studio web previews and native HTTP disc clients (`--disc-url`).
 Used by Studio slice playback and native HTTP VFS clients (`--vfs-url`).
 
 - `GET /api/v1/vfs/index`: returns `{"files": [{"path": "...", "size": <u64>}]}` sorted by canonical relative `path`.
-  - When `--vfs-dir` is set, the index covers flat top-level files, nested flat directory trees (such as `emi/bin/test.emi/1`), and `.zip`/`.pk4` packs (indexed as `<pack>/<entry>`).
-  - When `--vfs-dir` is omitted and `--mods-dir` is set, the index falls back to `--mods-dir` (top-level directories and `.zip`/`.pk4` packs only).
+  - When `--vfs-dir` is set, the index covers flat top-level files, nested flat directory trees (such as `emi/bin/test.emi/1`), and `.zip` packs (with edge-only `.pk4` read fallback, indexed as `<pack>/<entry>`).
+  - When `--vfs-dir` is omitted and `--mods-dir` is set, the index falls back to `--mods-dir` (top-level directories and `.zip` packs with edge-only `.pk4` read fallback).
   - Symlinks and unsafe archive entries are excluded.
 - `GET /api/v1/vfs/{path}` and alias `GET /api/v1/vfs/file/{path}`:
   serve an individual file from `--vfs-dir` (or `--mods-dir` fallback). Encode each path segment separately (for example `art/a%20b`).
   - Returns `200 OK` with exact `Content-Length` for full reads, or `206 Partial Content` with exact `Content-Range` when a single `Range` header is supplied (`416` on invalid or multi-range headers).
-  - Flat files and stored ZIP entries seek directly; Deflate entries stream through bounded buffers with backpressure and stop on disconnect.
+  - Flat files seek directly; stored ZIP entries use positional `pread` over cached handles; Deflate entries stream through bounded buffers with backpressure and stop on disconnect.
   - Path traversal components return `400 Bad Request`; escaping symlinks and unsafe archive entries return `403 Forbidden`; requesting an archive file directly without an entry path returns `404 Not Found`.
-- `GET /api/v1/mods/list`: returns `{"packs": ["..."]}` listing top-level directories and `.zip`/`.pk4` archives in `--mods-dir`.
+- `GET /api/v1/mods/list`: returns `{"packs": ["..."]}` listing top-level directories and `.zip` archives (plus legacy `.pk4` read fallback) in `--mods-dir`.
 - `GET /api/v1/mods/{pack}/{path}`: serves an individual pack entry from `--mods-dir` with full or single-range transfer.
 
 ### Slice manifests, state, and native capture
