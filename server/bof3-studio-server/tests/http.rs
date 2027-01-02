@@ -3,9 +3,9 @@ use std::io::{Seek, SeekFrom, Write};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
-use axum::http::{Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
-use bof3_studio_server::{Config, NativeEditor, router};
+use bof3_studio_server::{Config, DualRouters, NativeEditor, dual_routers, router};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tower::ServiceExt;
@@ -1468,4 +1468,207 @@ async fn live_stage3_editor_ffi_over_studio_server() {
     }
 
     assert_eq!(post_json("/api/v1/studio/engine/mode", r#"{"action":"stop"}"#).await.status(), StatusCode::OK);
+}
+
+fn setup_dual_router_fixtures(root: &std::path::Path, public_site_url: Option<String>) -> Config {
+    let previews = root.join("previews");
+    let private = root.join("private");
+    let engines = root.join("engines");
+    let disc = root.join("disc.bin");
+    let slices = root.join("slices");
+    let mods = root.join("mods");
+    let vfs = root.join("vfs");
+    let workspace = root.join("workspace");
+    let remaster_work = root.join("remaster-work");
+    let remaster_out = root.join("remaster-out");
+    let modpacks = root.join("modpacks");
+    let engine_bin = root.join("engine-bin");
+
+    for dir in [
+        previews.join("previews"),
+        previews.join("studio"),
+        previews.join("bof3-previews/studio"),
+        previews.join("bof3-previews/private"),
+        previews.join("mix"),
+        previews.join("preview"),
+        private.clone(),
+        engines.join("bof3-enhanced"),
+        slices.join("s1"),
+        mods.join("p"),
+        vfs.clone(),
+        workspace.clone(),
+        remaster_work.clone(),
+        remaster_out.clone(),
+        modpacks.clone(),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(previews.join("index.html"), "<!doctype html><html><head><title>Site</title></head><body>ok</body></html>").unwrap();
+    fs::write(previews.join("previews/catalog.json"), json!({"tracks": [{"id": "demo", "title": "Demo", "summary": "Public track"}]}).to_string()).unwrap();
+    fs::write(previews.join("studio/index.html"), "studio-leak").unwrap();
+    fs::write(previews.join("bof3-previews/studio/index.html"), "studio-leak").unwrap();
+    fs::write(previews.join("bof3-previews/private/secret.png"), b"leak").unwrap();
+    fs::write(previews.join("mix/index.html"), "mix-leak").unwrap();
+    fs::write(previews.join("preview/images.zip"), b"zip-leak").unwrap();
+    fs::write(private.join("secret.png"), b"private-bytes").unwrap();
+    fs::write(engines.join("bof3-enhanced/index.html"), "<!doctype html><html><body>engine</body></html>").unwrap();
+    fs::write(&disc, vec![0u8; 2352]).unwrap();
+    fs::write(slices.join("s1/manifest.json"), "{}").unwrap();
+    fs::write(mods.join("p/a"), b"mod-a").unwrap();
+    fs::write(vfs.join("a"), b"vfs-a").unwrap();
+    fs::write(&engine_bin, b"stub").unwrap();
+
+    Config {
+        disc: Some(disc),
+        slices_dir: Some(slices),
+        mods_dir: Some(mods),
+        vfs_dir: Some(vfs),
+        previews_dir: Some(previews),
+        private_dir: Some(private),
+        engine_dir: Some(engines),
+        default_engine: Some("bof3-enhanced".into()),
+        engine_bin: Some(engine_bin),
+        workspace_dir: Some(workspace),
+        public_url: Some("https://studio.lab.example".into()),
+        public_site_url,
+        cors_origins: vec!["https://previews.example".into()],
+        remaster_work: Some(remaster_work),
+        remaster_out: Some(remaster_out),
+        modpacks_dir: Some(modpacks),
+        ..Config::default()
+    }
+}
+
+async fn assert_public_blocked_routes(public: &Router) {
+    let blocked = [
+        "/studio",
+        "/studio/",
+        "/studio/engine",
+        "/studio/engine/",
+        "/bof3-previews/studio",
+        "/bof3-previews/studio/index.html",
+        "/api/v1/studio/status",
+        "/api/v1/studio/engine/field",
+        "/api/v1/studio/engine/field/mod",
+        "/api/v1/capture",
+        "/api/v1/disc/info",
+        "/api/v1/disc/range",
+        "/api/v1/disc/bin",
+        "/api/v1/slices/s1/manifest",
+        "/api/v1/slices/s1/state",
+        "/api/v1/vfs/index",
+        "/api/v1/vfs/file/a",
+        "/api/v1/mods/list",
+        "/api/v1/mods/catalog",
+        "/api/v1/mods/state",
+        "/api/v1/mods/install",
+        "/api/v1/mods/p/a",
+        "/api/v1/remaster/status",
+        "/api/v1/modpacks/preview/images.zip",
+        "/api/v1/modpacks/mix",
+        "/mix",
+        "/mix/subset",
+        "/preview/images.zip",
+        "/bof3-previews/private",
+        "/bof3-previews/private/",
+        "/bof3-previews/private/secret.png",
+    ];
+    for path in blocked {
+        for method in [Method::GET, Method::HEAD] {
+            let resp = send(public, Request::builder().method(method.clone()).uri(path).body(Body::empty()).unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path} should be 404 on public router");
+        }
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            let resp = send(public, Request::builder().method(method.clone()).uri(path).body(Body::empty()).unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {path} should be 405 on public router");
+            assert_eq!(resp.headers()[header::ALLOW], "GET, HEAD, OPTIONS");
+        }
+    }
+}
+
+#[tokio::test]
+async fn dual_routers_isolate_public_previews_from_studio_and_private_routes() {
+    let root = tempdir().unwrap();
+    let DualRouters { studio, public } = dual_routers(setup_dual_router_fixtures(root.path(), Some("https://previews.example".into()))).unwrap();
+
+    // Private Studio router keeps every configured capability enabled.
+    let studio_health = json_body(&studio, "/api/v1/health").await;
+    assert_eq!(studio_health["ok"], true);
+    assert_eq!(studio_health["studio"], true);
+    assert_eq!(studio_health["disc"], true);
+    assert_eq!(studio_health["capture"], true);
+    assert_eq!(studio_health["slices"], true);
+    assert_eq!(studio_health["mods"], true);
+    assert_eq!(studio_health["default_engine"], "bof3-enhanced");
+
+    let studio_caps = json_body(&studio, "/api/v1/capabilities").await;
+    assert_eq!(studio_caps["studio"], true);
+    assert_eq!(studio_caps["disc_attached"], true);
+    assert!(studio_caps["workspaces"].as_array().unwrap().iter().any(|w| w == "pipeline"));
+
+    for path in ["/studio/", "/api/v1/studio/engine/status", "/api/v1/disc/info", "/api/v1/mods/list", "/api/v1/slices/s1/manifest", "/api/v1/vfs/index", "/bof3-previews/private/secret.png"] {
+        assert_eq!(get(&studio, path).await.status(), StatusCode::OK, "studio route {path} should be 200");
+    }
+    let studio_track = String::from_utf8(bytes(get(&studio, "/p/demo/").await).await.to_vec()).unwrap();
+    assert!(studio_track.contains("https://studio.lab.example/p/demo/"));
+
+    // Public router reports studio/disc/capture/slices/mods false and serves only public routes.
+    for health_path in ["/health", "/api/v1/health"] {
+        let resp = get(&public, health_path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("no-store"));
+        let body: Value = serde_json::from_slice(&bytes(resp).await).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["studio"], false);
+        assert_eq!(body["disc"], false);
+        assert_eq!(body["capture"], false);
+        assert_eq!(body["slices"], false);
+        assert_eq!(body["mods"], false);
+        assert!(body.get("native_editor").is_none());
+        assert_eq!(body["default_engine"], "bof3-enhanced");
+        assert_eq!(body["engine_url"], "/engines/latest/");
+    }
+
+    let pub_caps = json_body(&public, "/api/v1/capabilities").await;
+    assert_eq!(pub_caps, json!({"schema": 1, "studio": false, "workspaces": [], "disc_attached": false, "static_ui": true, "binary_ws": false, "sse_events": false}));
+
+    for path in ["/", "/bof3-previews/", "/p/demo/", "/play/", "/api/v1/engines", "/engines/latest/"] {
+        assert_eq!(get(&public, path).await.status(), StatusCode::OK, "public route {path} should be 200");
+    }
+    assert_eq!(send(&public, Request::head("/").body(Body::empty()).unwrap()).await.status(), StatusCode::OK);
+
+    let pub_track = String::from_utf8(bytes(get(&public, "/p/demo/").await).await.to_vec()).unwrap();
+    assert!(pub_track.contains("https://previews.example/p/demo/"));
+    assert!(!pub_track.contains("studio.lab.example"));
+
+    let pub_play = String::from_utf8(bytes(get(&public, "/play/").await).await.to_vec()).unwrap();
+    assert!(pub_play.contains("https://previews.example/play/"));
+    assert!(!pub_play.contains("studio.lab.example"));
+
+    assert_public_blocked_routes(&public).await;
+
+    for mounted in ["/", "/health", "/api/v1/health", "/api/v1/capabilities", "/api/v1/engines", "/play/"] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            let resp = send(&public, Request::builder().method(method.clone()).uri(mounted).body(Body::empty()).unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {mounted} should be 405 on public router");
+            assert_eq!(resp.headers()[header::ALLOW], "GET, HEAD, OPTIONS");
+        }
+    }
+
+    let api_opt = send(&public, Request::builder().method(Method::OPTIONS).uri("/api/v1/health").header(header::ORIGIN, "https://previews.example").body(Body::empty()).unwrap()).await;
+    assert_eq!(api_opt.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api_opt.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://previews.example");
+    assert_eq!(api_opt.headers()[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, HEAD, OPTIONS");
+
+    let root_opt = send(&public, Request::builder().method(Method::OPTIONS).uri("/").body(Body::empty()).unwrap()).await;
+    assert_eq!(root_opt.status(), StatusCode::NO_CONTENT);
+    assert_eq!(root_opt.headers()[header::ALLOW], "GET, HEAD, OPTIONS");
+
+    // Without public_site_url, public OG tags derive origin from request headers and never leak Studio URL.
+    let fallback_root = tempdir().unwrap();
+    let DualRouters { public: fallback_public, .. } = dual_routers(setup_dual_router_fixtures(fallback_root.path(), None)).unwrap();
+    let req = Request::get("/p/demo/").header(header::HOST, "previews.bof3.example").header("x-forwarded-proto", "https").body(Body::empty()).unwrap();
+    let fallback_html = String::from_utf8(bytes(send(&fallback_public, req).await).await.to_vec()).unwrap();
+    assert!(fallback_html.contains("https://previews.bof3.example/p/demo/"));
+    assert!(!fallback_html.contains("studio.lab.example"));
 }

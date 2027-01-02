@@ -464,11 +464,11 @@ fn inject_meta_tags(html: &str, meta: &PageMeta, site_name: &str, origin: &str) 
     out
 }
 
-fn render_html_page(app: &crate::Server, headers: &HeaderMap, meta: PageMeta) -> Result<Response> {
+fn render_html_page_with_origin(app: &crate::Server, headers: &HeaderMap, meta: PageMeta, configured_origin: Option<&str>) -> Result<Response> {
     let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
     let index_html = read_text_file(previews, "index.html").ok_or(StatusCode::NOT_FOUND)?;
     let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
-    let origin = origin_base(app.config.public_url.as_deref(), headers);
+    let origin = origin_base(configured_origin, headers);
     let rendered = inject_meta_tags(&index_html, &meta, site_name, &origin);
     let mut resp = (StatusCode::OK, rendered).into_response();
     let out = resp.headers_mut();
@@ -477,13 +477,18 @@ fn render_html_page(app: &crate::Server, headers: &HeaderMap, meta: PageMeta) ->
     Ok(resp)
 }
 
-pub(crate) async fn preview_entity(State(app): State<App>, Path(slug): Path<String>, uri: Uri, headers: HeaderMap) -> Result<Response> {
+fn render_html_page(app: &crate::Server, headers: &HeaderMap, meta: PageMeta) -> Result<Response> {
+    render_html_page_with_origin(app, headers, meta, app.config.public_url.as_deref())
+}
+
+pub(crate) async fn preview_entity(State(app): State<App>, Path(slug): Path<String>, uri: Uri, headers: HeaderMap, public_origin: Option<axum::Extension<crate::PublicOrigin>>) -> Result<Response> {
     let query = uri.query().unwrap_or("").to_owned();
     blocking(move || {
         let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
         let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
         let meta = resolve_preview_track_meta(previews, &slug, &query, site_name);
-        render_html_page(&app, &headers, meta)
+        let configured_origin = if public_origin.is_some() { app.config.public_site_url.as_deref() } else { app.config.public_url.as_deref() };
+        render_html_page_with_origin(&app, &headers, meta, configured_origin)
     })
     .await
 }
@@ -528,7 +533,7 @@ pub(crate) async fn studio_tab(State(app): State<App>, Path(tab): Path<String>, 
     .await
 }
 
-pub(crate) async fn play_page(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+pub(crate) async fn play_page(State(app): State<App>, headers: HeaderMap, public_origin: Option<axum::Extension<crate::PublicOrigin>>) -> Result<Response> {
     blocking(move || {
         let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
         let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
@@ -540,7 +545,8 @@ pub(crate) async fn play_page(State(app): State<App>, headers: HeaderMap) -> Res
             bof3_base: "../",
             image_path,
         };
-        render_html_page(&app, &headers, meta)
+        let configured_origin = if public_origin.is_some() { app.config.public_site_url.as_deref() } else { app.config.public_url.as_deref() };
+        render_html_page_with_origin(&app, &headers, meta, configured_origin)
     })
     .await
 }

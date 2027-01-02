@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 
 use axum::serve::ListenerExt;
-use bof3_studio_server::{Config, CoopCoepMode, EditorSource, NativeEditor, router};
+use bof3_studio_server::{Config, CoopCoepMode, DualRouters, EditorSource, NativeEditor, dual_routers, router};
 use pico_args::Arguments;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 fn option<T: std::str::FromStr>(args: &mut Arguments, flag: &'static str, variable: &str) -> Result<Option<T>, Box<dyn std::error::Error>>
 where
@@ -58,6 +59,44 @@ fn native_editor(args: &mut Arguments, bind: SocketAddr) -> Result<Option<Native
     }
 }
 
+fn validate_binds(bind: SocketAddr, public_bind: Option<SocketAddr>) -> Result<(), String> {
+    if public_bind.is_some_and(|addr| addr == bind && addr.port() != 0) {
+        return Err("--public-bind must differ from --bind".into());
+    }
+    Ok(())
+}
+
+fn enable_nodelay(socket: &mut TcpStream) {
+    if let Err(error) = socket.set_nodelay(true) {
+        eprintln!("TCP_NODELAY failed: {error}");
+    }
+}
+
+async fn bind_listener(addr: SocketAddr, label: &str) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(addr).await?;
+    eprintln!("{label} listening on http://{}", listener.local_addr()?);
+    Ok(listener)
+}
+
+async fn wait_for_stop(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn validate_binds_rejects_colliding_ports() {
+    let studio: SocketAddr = ([127, 0, 0, 1], 8765).into();
+    let public: SocketAddr = ([127, 0, 0, 1], 8083).into();
+    let ephemeral: SocketAddr = ([127, 0, 0, 1], 0).into();
+    assert_eq!(validate_binds(studio, None), Ok(()));
+    assert_eq!(validate_binds(studio, Some(public)), Ok(()));
+    assert_eq!(validate_binds(ephemeral, Some(ephemeral)), Ok(()));
+    assert_eq!(validate_binds(studio, Some(studio)), Err("--public-bind must differ from --bind".into()));
+}
+
 #[test]
 fn native_authoring_requires_explicit_local_flags() {
     let parse = |ip: [u8; 4], flags: &[&str]| {
@@ -93,60 +132,81 @@ async fn shutdown() {
     tokio::signal::ctrl_c().await.expect("install interrupt listener");
 }
 
+fn load_config(args: &mut Arguments) -> Result<(SocketAddr, Option<SocketAddr>, Config), Box<dyn std::error::Error>> {
+    let bind: SocketAddr = option(args, "--bind", "BOF3_BIND")?.unwrap_or(([127, 0, 0, 1], 8080).into());
+    let public_bind: Option<SocketAddr> = option(args, "--public-bind", "BOF3_PUBLIC_BIND")?;
+    validate_binds(bind, public_bind)?;
+    let config = Config {
+        data_dir: option(args, "--data-dir", "BOF3_DATA_DIR")?,
+        disc: option(args, "--disc", "BOF3_DISC")?,
+        sector_size: option(args, "--sector-size", "BOF3_SECTOR_SIZE")?,
+        serial: option(args, "--serial", "BOF3_SERIAL")?,
+        cue_text: option::<std::path::PathBuf>(args, "--cue", "BOF3_CUE")?.map(std::fs::read_to_string).transpose()?,
+        slices_dir: option(args, "--slices-dir", "BOF3_SLICES_DIR")?,
+        mods_dir: option(args, "--mods-dir", "BOF3_MODS_DIR")?,
+        saves_dir: option(args, "--saves-dir", "BOF3_SAVES_DIR")?,
+        vfs_dir: option(args, "--vfs-dir", "BOF3_VFS_DIR")?,
+        previews_dir: option(args, "--previews-dir", "BOF3_PREVIEWS_DIR")?,
+        private_dir: option(args, "--private-dir", "BOF3_PRIVATE_DIR")?,
+        engine_dir: option(args, "--engine-dir", "BOF3_ENGINES_DIR")?,
+        default_engine: option(args, "--default-engine", "BOF3_DEFAULT_ENGINE")?,
+        engine_bin: option(args, "--engine-bin", "BOF3_ENGINE_BIN")?,
+        native_editor: native_editor(args, bind)?,
+        workspace_dir: option(args, "--workspace", "BOF3_WORKSPACE_DIR")?,
+        disc_dir: option(args, "--disc-dir", "BOF3_DISC_DIR")?,
+        public_url: option(args, "--public-url", "BOF3_PUBLIC_URL")?,
+        public_site_url: option(args, "--public-site-url", "BOF3_PUBLIC_SITE_URL")?,
+        site_name: option(args, "--site-name", "BOF3_SITE_NAME")?,
+        cors_origins: csv_option(args, "--cors-origins", "BOF3_CORS_ORIGINS")?,
+        coop_coep: option::<CoopCoepMode>(args, "--coop-coep", "BOF3_COOP_COEP")?.unwrap_or_default(),
+        cache_mb: option(args, "--cache-mb", "BOF3_CACHE_MB")?,
+        read_only: bool_option(args, "--read-only", "BOF3_READ_ONLY")?,
+        auth_token: option(args, "--auth-token", "BOF3_AUTH_TOKEN")?,
+        mod_catalog_url: option(args, "--mod-catalog-url", "BOF3_MOD_CATALOG_URL")?,
+        remaster_work: option(args, "--remaster-work", "BOF3_REMASTER_WORK")?,
+        remaster_out: option(args, "--remaster-out", "BOF3_REMASTER_OUT")?,
+        modpacks_dir: option(args, "--modpacks-dir", "BOF3_MODPACKS_DIR")?,
+    };
+    Ok((bind, public_bind, config))
+}
+
+async fn serve_dual(bind: SocketAddr, public_addr: SocketAddr, config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let DualRouters { studio, public } = dual_routers(config)?;
+    let studio_listener = bind_listener(bind, "Studio").await?.tap_io(enable_nodelay);
+    let public_listener = bind_listener(public_addr, "Public previews").await?.tap_io(enable_nodelay);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        shutdown().await;
+        let _ = stop_tx.send(true);
+    });
+    let studio_srv = axum::serve(studio_listener, studio).with_graceful_shutdown(wait_for_stop(stop_rx.clone()));
+    let public_srv = axum::serve(public_listener, public).with_graceful_shutdown(wait_for_stop(stop_rx));
+    let result = tokio::try_join!(studio_srv, public_srv);
+    signal_task.abort();
+    result?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         println!(
-            "bof3-studio-server [--bind 127.0.0.1:8080] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--remaster-work DIR] [--remaster-out DIR] [--modpacks-dir DIR] [--public-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--mod-catalog-url URL]"
+            "bof3-studio-server [--bind 127.0.0.1:8080] [--public-bind ADDR] [--data-dir DIR] [--disc IMAGE] [--sector-size BYTES] [--serial ID] [--cue FILE] [--slices-dir DIR] [--mods-dir DIR] [--saves-dir DIR] [--vfs-dir DIR] [--previews-dir DIR] [--private-dir DIR] [--engine-dir DIR] [--default-engine NAME] [--engine-bin FILE] [--workspace DIR] [--disc-dir DIR] [--remaster-work DIR] [--remaster-out DIR] [--modpacks-dir DIR] [--public-url URL] [--public-site-url URL] [--site-name NAME] [--cors-origins CSV] [--coop-coep auto|on|off] [--cache-mb MB] [--read-only] [--auth-token TOKEN] [--mod-catalog-url URL]"
         );
         println!("Native authoring (Unix, --features editor-ffi): --workspace DIR --editor-host LIBRARY --game-module MODULE [--editor-disc SOURCE] [--editor-pack DIR_OR_ZIP]... Loopback only.");
         return Ok(());
     }
 
-    let bind: SocketAddr = option(&mut args, "--bind", "BOF3_BIND")?.unwrap_or(([127, 0, 0, 1], 8080).into());
-    let config = Config {
-        data_dir: option(&mut args, "--data-dir", "BOF3_DATA_DIR")?,
-        disc: option(&mut args, "--disc", "BOF3_DISC")?,
-        sector_size: option(&mut args, "--sector-size", "BOF3_SECTOR_SIZE")?,
-        serial: option(&mut args, "--serial", "BOF3_SERIAL")?,
-        cue_text: option::<std::path::PathBuf>(&mut args, "--cue", "BOF3_CUE")?.map(std::fs::read_to_string).transpose()?,
-        slices_dir: option(&mut args, "--slices-dir", "BOF3_SLICES_DIR")?,
-        mods_dir: option(&mut args, "--mods-dir", "BOF3_MODS_DIR")?,
-        saves_dir: option(&mut args, "--saves-dir", "BOF3_SAVES_DIR")?,
-        vfs_dir: option(&mut args, "--vfs-dir", "BOF3_VFS_DIR")?,
-        previews_dir: option(&mut args, "--previews-dir", "BOF3_PREVIEWS_DIR")?,
-        private_dir: option(&mut args, "--private-dir", "BOF3_PRIVATE_DIR")?,
-        engine_dir: option(&mut args, "--engine-dir", "BOF3_ENGINES_DIR")?,
-        default_engine: option(&mut args, "--default-engine", "BOF3_DEFAULT_ENGINE")?,
-        engine_bin: option(&mut args, "--engine-bin", "BOF3_ENGINE_BIN")?,
-        native_editor: native_editor(&mut args, bind)?,
-        workspace_dir: option(&mut args, "--workspace", "BOF3_WORKSPACE_DIR")?,
-        disc_dir: option(&mut args, "--disc-dir", "BOF3_DISC_DIR")?,
-        public_url: option(&mut args, "--public-url", "BOF3_PUBLIC_URL")?,
-        site_name: option(&mut args, "--site-name", "BOF3_SITE_NAME")?,
-        cors_origins: csv_option(&mut args, "--cors-origins", "BOF3_CORS_ORIGINS")?,
-        coop_coep: option::<CoopCoepMode>(&mut args, "--coop-coep", "BOF3_COOP_COEP")?.unwrap_or_default(),
-        cache_mb: option(&mut args, "--cache-mb", "BOF3_CACHE_MB")?,
-        read_only: bool_option(&mut args, "--read-only", "BOF3_READ_ONLY")?,
-        auth_token: option(&mut args, "--auth-token", "BOF3_AUTH_TOKEN")?,
-        mod_catalog_url: option(&mut args, "--mod-catalog-url", "BOF3_MOD_CATALOG_URL")?,
-        remaster_work: option(&mut args, "--remaster-work", "BOF3_REMASTER_WORK")?,
-        remaster_out: option(&mut args, "--remaster-out", "BOF3_REMASTER_OUT")?,
-        modpacks_dir: option(&mut args, "--modpacks-dir", "BOF3_MODPACKS_DIR")?,
-    };
+    let (bind, public_bind, config) = load_config(&mut args)?;
     if !args.finish().is_empty() {
         return Err("unexpected argument, see --help".into());
     }
-
+    if let Some(public_addr) = public_bind {
+        return serve_dual(bind, public_addr, config).await;
+    }
     let app = router(config)?;
-    let listener = TcpListener::bind(bind).await?;
-    eprintln!("Studio listening on http://{}", listener.local_addr()?);
-    let listener = listener.tap_io(|socket| {
-        if let Err(error) = socket.set_nodelay(true) {
-            eprintln!("TCP_NODELAY failed: {error}");
-        }
-    });
+    let listener = bind_listener(bind, "Studio").await?.tap_io(enable_nodelay);
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }
