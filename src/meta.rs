@@ -1,7 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Dynamic per-entity Open Graph and Twitter Card `<meta>` injection for canonical share URLs
 //! (`/p/<slug>/`, `/studio/<tab>/`, `/play/`), matching static Pages pre-rendering 1:1.
-
-use std::io::Read;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -9,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use cap_std::fs::Dir;
 use serde_json::Value;
 
-use crate::{App, Result, blocking, component, open};
+use crate::{App, Result, blocking, component};
 
 const DEFAULT_SITE_NAME: &str = "BOF3 Studio";
 
@@ -34,13 +33,6 @@ pub(crate) fn escape_html(raw: &str) -> String {
         }
     }
     out
-}
-
-fn read_text_file(root: &Dir, path: &str) -> Option<String> {
-    let mut file = open(root, path).ok()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    Some(text)
 }
 
 fn file_exists(root: &Dir, path: &str) -> bool {
@@ -97,7 +89,7 @@ fn resolve_preview_track_meta(previews: &Dir, slug: &str, query: &str, site_name
     let pregenerated_og = if component(slug).is_ok() && file_exists(previews, &format!("og/{slug}.webp")) { Some(format!("/og/{slug}.webp")) } else { None };
     let target_item = query_param(query, "item").map(|raw| raw.rsplit_once('/').map_or(raw, |(_, id)| id));
 
-    let (catalog_prefix, catalog_raw) = if let Some(raw) = read_text_file(previews, "previews/catalog.json") { ("previews/", Some(raw)) } else { ("", read_text_file(previews, "catalog.json")) };
+    let (catalog_prefix, catalog_raw) = if let Some(raw) = crate::read_text(previews, "previews/catalog.json") { ("previews/", Some(raw)) } else { ("", crate::read_text(previews, "catalog.json")) };
     if let Some(raw) = catalog_raw
         && let Ok(doc) = serde_json::from_str::<Value>(&raw)
         && let Some(tracks) = doc["tracks"].as_array()
@@ -110,7 +102,7 @@ fn resolve_preview_track_meta(previews: &Dir, slug: &str, query: &str, site_name
             && let Some(manifest_rel) = track["manifest"].as_str()
         {
             let manifest_path = format!("{catalog_prefix}{manifest_rel}");
-            if let Some(mraw) = read_text_file(previews, &manifest_path)
+            if let Some(mraw) = crate::read_text(previews, &manifest_path)
                 && let Ok(mdoc) = serde_json::from_str::<Value>(&mraw)
                 && let Some(entries) = mdoc["entries"].as_array()
             {
@@ -215,7 +207,14 @@ fn is_closing_tag(tag: &str, expected: &str) -> bool {
     bytes[2..after].eq_ignore_ascii_case(expected.as_bytes()) && matches!(bytes[after], b'>' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
 }
 
-fn parse_start_tag(tag: &str) -> Option<(String, bool, Vec<AttrSpan>)> {
+fn skip_html_space(bytes: &[u8], mut i: usize, end: usize) -> usize {
+    while i < end && is_html_space(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn parse_tag_name_and_bounds(tag: &str) -> Option<(String, bool, usize, usize)> {
     let bytes = tag.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'<' || *bytes.last()? != b'>' || !bytes[1].is_ascii_alphabetic() {
         return None;
@@ -231,55 +230,58 @@ fn parse_start_tag(tag: &str) -> Option<(String, bool, Vec<AttrSpan>)> {
     }
     let self_closing = end_before_gt > i && bytes[end_before_gt - 1] == b'/';
     let inner_end = if self_closing { end_before_gt - 1 } else { end_before_gt };
+    Some((name, self_closing, i, inner_end))
+}
 
+fn parse_attr_value(bytes: &[u8], start: usize, inner_end: usize) -> (usize, usize, usize) {
+    if start < inner_end && (bytes[start] == b'"' || bytes[start] == b'\'') {
+        let quote = bytes[start];
+        let val_start = start + 1;
+        let mut i = val_start;
+        while i < inner_end && bytes[i] != quote {
+            i += 1;
+        }
+        let next = if i < inner_end && bytes[i] == quote { i + 1 } else { i };
+        return (val_start, i, next);
+    }
+    let mut i = start;
+    while i < inner_end && !is_html_space(bytes[i]) {
+        i += 1;
+    }
+    (start, i, i)
+}
+
+fn parse_attr_span(bytes: &[u8], mut i: usize, inner_end: usize) -> Option<(AttrSpan, usize)> {
+    while i < inner_end && (is_html_space(bytes[i]) || bytes[i] == b'/') {
+        i += 1;
+    }
+    if i >= inner_end {
+        return None;
+    }
+    let name_start = i;
+    while i < inner_end && !matches!(bytes[i], b'=' | b'/') && !is_html_space(bytes[i]) {
+        i += 1;
+    }
+    let name_end = i;
+    if name_start == name_end {
+        return parse_attr_span(bytes, i + 1, inner_end);
+    }
+    i = skip_html_space(bytes, i, inner_end);
+    if i < inner_end && bytes[i] == b'=' {
+        let val_pos = skip_html_space(bytes, i + 1, inner_end);
+        let (val_start, val_end, next) = parse_attr_value(bytes, val_pos, inner_end);
+        return Some((AttrSpan { name_start, name_end, val_start, val_end, has_value: true }, next));
+    }
+    Some((AttrSpan { name_start, name_end, val_start: name_end, val_end: name_end, has_value: false }, i))
+}
+
+fn parse_start_tag(tag: &str) -> Option<(String, bool, Vec<AttrSpan>)> {
+    let (name, self_closing, mut i, inner_end) = parse_tag_name_and_bounds(tag)?;
+    let bytes = tag.as_bytes();
     let mut attrs = Vec::new();
-    while i < inner_end {
-        while i < inner_end && (is_html_space(bytes[i]) || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= inner_end {
-            break;
-        }
-        let name_start = i;
-        while i < inner_end && !matches!(bytes[i], b'=' | b'/') && !is_html_space(bytes[i]) {
-            i += 1;
-        }
-        let name_end = i;
-        if name_start == name_end {
-            i += 1;
-            continue;
-        }
-        while i < inner_end && is_html_space(bytes[i]) {
-            i += 1;
-        }
-        if i < inner_end && bytes[i] == b'=' {
-            i += 1;
-            while i < inner_end && is_html_space(bytes[i]) {
-                i += 1;
-            }
-            if i < inner_end && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < inner_end && bytes[i] != q {
-                    i += 1;
-                }
-                let val_end = i;
-                if i < inner_end && bytes[i] == q {
-                    i += 1;
-                }
-                attrs.push(AttrSpan { name_start, name_end, val_start, val_end, has_value: true });
-            } else {
-                let val_start = i;
-                while i < inner_end && !is_html_space(bytes[i]) {
-                    i += 1;
-                }
-                let val_end = i;
-                attrs.push(AttrSpan { name_start, name_end, val_start, val_end, has_value: true });
-            }
-        } else {
-            attrs.push(AttrSpan { name_start, name_end, val_start: name_end, val_end: name_end, has_value: false });
-        }
+    while let Some((span, next)) = parse_attr_span(bytes, i, inner_end) {
+        attrs.push(span);
+        i = next;
     }
     Some((name, self_closing, attrs))
 }
@@ -466,7 +468,7 @@ fn inject_meta_tags(html: &str, meta: &PageMeta, site_name: &str, origin: &str) 
 
 fn render_html_page_with_origin(app: &crate::Server, headers: &HeaderMap, meta: PageMeta, configured_origin: Option<&str>) -> Result<Response> {
     let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let index_html = read_text_file(previews, "index.html").ok_or(StatusCode::NOT_FOUND)?;
+    let index_html = crate::read_text(previews, "index.html").ok_or(StatusCode::NOT_FOUND)?;
     let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
     let origin = origin_base(configured_origin, headers);
     let rendered = inject_meta_tags(&index_html, &meta, site_name, &origin);
@@ -493,34 +495,58 @@ pub(crate) async fn preview_entity(State(app): State<App>, Path(slug): Path<Stri
     .await
 }
 
-pub(crate) async fn studio_root(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+fn resolve_site_name(app: &App) -> &str {
+    app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME)
+}
+
+fn resolve_og_image(previews: &Dir, candidates: &[String]) -> Option<String> {
+    candidates.iter().find(|rel| file_exists(previews, rel)).map(|rel| format!("/{rel}")).or_else(|| fallback_og_index(previews))
+}
+
+struct StaticPage {
+    title_prefix: &'static str,
+    description: &'static str,
+    canonical_path: &'static str,
+    og_rel: &'static str,
+}
+
+async fn render_static_page(app: App, headers: HeaderMap, spec: StaticPage, public_origin: Option<axum::Extension<crate::PublicOrigin>>) -> Result<Response> {
     blocking(move || {
         let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
-        let image_path = if file_exists(previews, "og/studio.webp") { Some("/og/studio.webp".to_owned()) } else { fallback_og_index(previews) };
-        let meta = PageMeta {
-            title: format!("Workbench | {site_name}"),
-            description: "Unified browser Studio for Breath of Fire III assets, mods, shaders, and live WebAssembly runtime.".to_owned(),
-            canonical_path: "/studio/".to_owned(),
-            bof3_base: "../",
-            image_path,
-        };
-        render_html_page(&app, &headers, meta)
+        let site_name = resolve_site_name(&app);
+        let image_path = resolve_og_image(previews, &[spec.og_rel.to_owned()]);
+        let meta =
+            PageMeta { title: format!("{} | {site_name}", spec.title_prefix), description: spec.description.to_owned(), canonical_path: spec.canonical_path.to_owned(), bof3_base: "../", image_path };
+        if public_origin.is_some() { render_html_page_with_origin(&app, &headers, meta, app.config.public_site_url.as_deref()) } else { render_html_page(&app, &headers, meta) }
     })
+    .await
+}
+
+pub(crate) async fn studio_root(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    render_static_page(
+        app,
+        headers,
+        StaticPage {
+            title_prefix: "Workbench",
+            description: "Unified browser Studio for Breath of Fire III assets, mods, shaders, and live WebAssembly runtime.",
+            canonical_path: "/studio/",
+            og_rel: "og/studio.webp",
+        },
+        None,
+    )
     .await
 }
 
 pub(crate) async fn studio_tab(State(app): State<App>, Path(tab): Path<String>, headers: HeaderMap) -> Result<Response> {
     blocking(move || {
         let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
-        let image_path = if component(&tab).is_ok() && file_exists(previews, &format!("og/{tab}.webp")) {
-            Some(format!("/og/{tab}.webp"))
-        } else if file_exists(previews, "og/studio.webp") {
-            Some("/og/studio.webp".to_owned())
-        } else {
-            fallback_og_index(previews)
-        };
+        let site_name = resolve_site_name(&app);
+        let mut candidates = Vec::with_capacity(2);
+        if component(&tab).is_ok() {
+            candidates.push(format!("og/{tab}.webp"));
+        }
+        candidates.push("og/studio.webp".to_owned());
+        let image_path = resolve_og_image(previews, &candidates);
         let meta = PageMeta {
             title: if tab == "engine" { format!("Fields & scripts | {site_name}") } else { format!("{tab} Studio | {site_name}") },
             description: format!("Authoring workspace for {tab} in {site_name}."),
@@ -534,19 +560,16 @@ pub(crate) async fn studio_tab(State(app): State<App>, Path(tab): Path<String>, 
 }
 
 pub(crate) async fn play_page(State(app): State<App>, headers: HeaderMap, public_origin: Option<axum::Extension<crate::PublicOrigin>>) -> Result<Response> {
-    blocking(move || {
-        let previews = app.previews.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        let site_name = app.config.site_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_SITE_NAME);
-        let image_path = if file_exists(previews, "og/play.webp") { Some("/og/play.webp".to_owned()) } else { fallback_og_index(previews) };
-        let meta = PageMeta {
-            title: format!("Play in Browser | {site_name}"),
-            description: "Run the latest WebAssembly engine build directly in your browser with local disc streaming and mod packs.".to_owned(),
-            canonical_path: "/play/".to_owned(),
-            bof3_base: "../",
-            image_path,
-        };
-        let configured_origin = if public_origin.is_some() { app.config.public_site_url.as_deref() } else { app.config.public_url.as_deref() };
-        render_html_page_with_origin(&app, &headers, meta, configured_origin)
-    })
+    render_static_page(
+        app,
+        headers,
+        StaticPage {
+            title_prefix: "Play in Browser",
+            description: "Run the latest WebAssembly engine build directly in your browser with local disc streaming and mod packs.",
+            canonical_path: "/play/",
+            og_rel: "og/play.webp",
+        },
+        public_origin,
+    )
     .await
 }

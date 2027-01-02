@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 mod assets;
 mod disc;
+pub mod error;
 mod meta;
 mod modpacks;
 mod mods;
@@ -20,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bof3_studio_core::api::{StudioState, routes as studio_routes};
-use bof3_studio_core::engine_host::{EngineHost, EngineHostKind};
+use bof3_studio_core::engine_host::{EngineHost, Kind as EngineHostKind};
 use bof3_studio_core::http::studio_api_router;
 use bof3_studio_core::workspace::Workspace;
 use bof3_studio_schema::{CapabilitiesResponse, HealthResponse};
@@ -39,14 +41,14 @@ pub enum CoopCoepMode {
 }
 
 impl std::str::FromStr for CoopCoepMode {
-    type Err = String;
+    type Err = error::Parse;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
             "on" | "true" | "1" | "always" => Ok(Self::On),
             "off" | "false" | "0" | "never" => Ok(Self::Off),
-            other => Err(format!("invalid COOP/COEP mode {other:?}; expected auto, on, or off")),
+            other => Err(error::Parse::InvalidCoopCoepMode { value: other.to_owned() }),
         }
     }
 }
@@ -66,7 +68,7 @@ pub struct NativeEditor {
 impl NativeEditor {
     #[cfg(all(feature = "editor-ffi", unix))]
     fn connect(self) -> io::Result<Box<dyn EngineHost + Send>> {
-        use bof3_studio_core::engine_host::{DynamicEditorHost, EditorHostConfigC};
+        use bof3_studio_core::engine_host::{Dynamic, EditorHostConfigC};
         use std::ffi::CString;
 
         let canonical = |path: PathBuf, flag: &str| path.canonicalize().map_err(|e| io::Error::new(e.kind(), format!("cannot resolve {flag}: {e}")));
@@ -87,7 +89,7 @@ impl NativeEditor {
         };
         // The FFI copies both strings before starting its session owner thread.
         let config = EditorHostConfigC { game_module_path: module.as_ptr(), pack_path: pack.as_deref().map_or(std::ptr::null(), std::ffi::CStr::as_ptr), ..EditorHostConfigC::headless(320, 180) };
-        let host = DynamicEditorHost::load_with_config(&library, &config).map_err(io::Error::other)?;
+        let host = Dynamic::load_with_config(&library, &config).map_err(io::Error::other)?;
         if !host.has_render_rgba() {
             return Err(io::Error::other("native editor host requires engine_editor_render_rgba"));
         }
@@ -694,6 +696,14 @@ fn open(root: &Dir, path: &str) -> Result<File> {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(root.open(path).map_err(status)?.into_std())
+}
+
+pub(crate) fn read_text(root: &Dir, path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut file = open(root, path).ok()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 fn file_response(file: File, mime: &str) -> Result<Response> {

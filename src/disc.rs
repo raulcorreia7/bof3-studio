@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -120,7 +121,7 @@ impl SieveShard {
 }
 
 struct InflightSlot {
-    result: Mutex<Option<std::result::Result<Bytes, String>>>,
+    result: Mutex<Option<std::result::Result<Bytes, crate::error::DiscRead>>>,
     ready: Condvar,
 }
 
@@ -129,7 +130,7 @@ impl InflightSlot {
         Self { result: Mutex::new(None), ready: Condvar::new() }
     }
 
-    fn finish(&self, outcome: std::result::Result<Bytes, String>) {
+    fn finish(&self, outcome: std::result::Result<Bytes, crate::error::DiscRead>) {
         if let Ok(mut guard) = self.result.lock() {
             *guard = Some(outcome);
             self.ready.notify_all();
@@ -143,7 +144,7 @@ impl InflightSlot {
         }
         match guard.as_ref().expect("populated") {
             Ok(bytes) => Ok(bytes.clone()),
-            Err(msg) => Err(io::Error::other(msg.clone())),
+            Err(err) => Err(io::Error::other(err.to_string())),
         }
     }
 }
@@ -161,7 +162,7 @@ impl Drop for InflightGuard<'_> {
             map.remove(&self.base);
         }
         if !self.completed {
-            self.slot.finish(Err("singleflight block read aborted".to_string()));
+            self.slot.finish(Err(crate::error::DiscRead::Aborted));
         }
     }
 }
@@ -270,9 +271,9 @@ impl Disc {
                             bytes
                         }
                         Err(err) => {
-                            let msg = err.to_string();
+                            let message = err.to_string();
                             guard.completed = true;
-                            leader.finish(Err(msg));
+                            leader.finish(Err(crate::error::DiscRead::Io { message }));
                             return Err(err);
                         }
                     }

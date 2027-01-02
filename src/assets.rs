@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -470,23 +471,30 @@ fn pread_body(file: Arc<File>, start: u64, len: u64) -> Result<Body> {
     Ok(Body::from_stream(chunks))
 }
 
-fn serve_pack_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, pack: &str, path: &str, headers: &HeaderMap) -> Result<Response> {
+struct ServeSource<'a> {
+    cache: &'a ZipIndexCache,
+    namespace: &'a str,
+    root: &'a Dir,
+    allow_root_files: bool,
+}
+
+fn serve_pack_entry(source: &ServeSource<'_>, pack: &str, path: &str, headers: &HeaderMap) -> Result<Response> {
     component(pack)?;
     relative(path)?;
     if !archive(pack) {
-        let kind = root.symlink_metadata(pack).map_err(status)?.file_type();
+        let kind = source.root.symlink_metadata(pack).map_err(status)?.file_type();
         if kind.is_symlink() {
             return Err(StatusCode::FORBIDDEN);
         }
         if kind.is_dir() {
-            let file = open(&root.open_dir(pack).map_err(status)?, path)?;
+            let file = open(&source.root.open_dir(pack).map_err(status)?, path)?;
             return serve_file(file, headers);
         }
         return Err(StatusCode::NOT_FOUND);
     }
 
-    let key = format!("{namespace}:{pack}");
-    let cached = cache.get_or_load(&key, root, pack)?;
+    let key = format!("{}:{pack}", source.namespace);
+    let cached = source.cache.get_or_load(&key, source.root, pack)?;
     let Some(&slot) = cached.by_name.get(path) else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -508,26 +516,26 @@ fn serve_pack_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, pack: &s
 
     let index = entry.index;
     let stored = entry.stored;
-    let zip = open_zip(root, pack)?;
+    let zip = open_zip(source.root, pack)?;
     transfer(headers, size, move |offset, len| Ok(stream_entry(zip, index, stored, offset, len)))
 }
 
-fn serve_entry(cache: &ZipIndexCache, namespace: &str, root: &Dir, allow_root_files: bool, path: &str, headers: &HeaderMap) -> Result<Response> {
+fn serve_entry(source: &ServeSource<'_>, path: &str, headers: &HeaderMap) -> Result<Response> {
     relative(path)?;
     let Some((head, tail)) = path.split_once('/') else {
-        if !allow_root_files {
+        if !source.allow_root_files {
             return Err(StatusCode::NOT_FOUND);
         }
-        let kind = root.symlink_metadata(path).map_err(status)?.file_type();
+        let kind = source.root.symlink_metadata(path).map_err(status)?.file_type();
         if kind.is_symlink() {
             return Err(StatusCode::FORBIDDEN);
         }
         if !kind.is_file() || archive(path) {
             return Err(StatusCode::NOT_FOUND);
         }
-        return serve_file(open(root, path)?, headers);
+        return serve_file(open(source.root, path)?, headers);
     };
-    serve_pack_entry(cache, namespace, root, head, tail, headers)
+    serve_pack_entry(source, head, tail, headers)
 }
 
 pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
@@ -535,7 +543,8 @@ pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(Stri
     relative(&path)?;
     blocking(move || {
         let root = app.mods.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-        serve_pack_entry(&app.zip_cache, "mods", root, &pack, &path, &headers)
+        let source = ServeSource { cache: &app.zip_cache, namespace: "mods", root, allow_root_files: false };
+        serve_pack_entry(&source, &pack, &path, &headers)
     })
     .await
 }
@@ -543,8 +552,9 @@ pub(crate) async fn asset(State(app): State<App>, Path((pack, path)): Path<(Stri
 pub(crate) async fn vfs_entry(State(app): State<App>, Path(path): Path<String>, headers: HeaderMap) -> Result<Response> {
     relative(&path)?;
     blocking(move || {
-        let (ns, root, allow_root_files) = vfs_source(&app).ok_or(StatusCode::NOT_FOUND)?;
-        serve_entry(&app.zip_cache, ns, root, allow_root_files, &path, &headers)
+        let (namespace, root, allow_root_files) = vfs_source(&app).ok_or(StatusCode::NOT_FOUND)?;
+        let source = ServeSource { cache: &app.zip_cache, namespace, root, allow_root_files };
+        serve_entry(&source, &path, &headers)
     })
     .await
 }

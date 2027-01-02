@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Native Rust Axum provider for `--modpacks-dir` (`BOF3_MODPACKS_DIR`), retiring
 //! the server-side archive routes of `mods/studio/serve.py`:
 //! - `GET  /preview/images.zip?p=...` (bounded stored PNG batch archive)
@@ -54,11 +55,7 @@ impl ModpacksState {
 }
 
 pub(crate) fn api_router(state: ModpacksApp) -> Router {
-    Router::new()
-        .route("/preview/images.zip", get(preview_images_zip))
-        .route("/mix", post(post_mix).layer(DefaultBodyLimit::max(MAX_COOK_BODY)))
-        .route("/mix/subset", post(post_mix_subset).layer(DefaultBodyLimit::max(MAX_COOK_BODY)))
-        .with_state(state)
+    root_get_router(Arc::clone(&state)).merge(root_post_router(state))
 }
 
 pub(crate) fn root_post_router(state: ModpacksApp) -> Router {
@@ -545,7 +542,68 @@ fn resolve_binding_keys(root: &Dir, identifier: &str) -> Result<BTreeSet<String>
     Ok(out)
 }
 
-fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
+type SubsetOwners = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+type DrawLayers = (String, String, BTreeMap<String, Vec<u8>>);
+
+struct SubsetRequest {
+    recipe: MixRecipe,
+    identifier: String,
+    wanted: BTreeSet<String>,
+}
+
+struct SubsetPacker {
+    stem: String,
+    stamp: String,
+    part_num: usize,
+    cur_size: usize,
+    entries: BTreeMap<String, Vec<u8>>,
+    sources: BTreeMap<String, String>,
+    staged_packs: Vec<(String, Vec<u8>)>,
+    keys_meta: Map<String, Value>,
+    mounts: Vec<String>,
+}
+
+impl SubsetPacker {
+    fn new(identifier: &str, portable_str: &str) -> Self {
+        let stem: String = identifier.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(40).collect();
+        let stamp = sha256_hex(format!("{identifier}{portable_str}").as_bytes())[..12].to_owned();
+        Self { stem, stamp, part_num: 0, cur_size: 0, entries: BTreeMap::new(), sources: BTreeMap::new(), staged_packs: Vec::new(), keys_meta: Map::new(), mounts: Vec::new() }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        self.part_num += 1;
+        let mod_id = format!("subset-{}-{}-{:03}", self.stem, self.stamp, self.part_num);
+        let file_name = format!("{mod_id}.zip");
+        let manifest = format!("api_version = 1\nid = \"{mod_id}\"\nname = \"Studio {} {}\"\ntextures = true\n", self.stem, self.part_num);
+        self.entries.insert("mod.toml".to_owned(), manifest.into_bytes());
+        let archive = write_zip_bytes(&self.entries)?;
+        self.staged_packs.push((format!("mods/{file_name}"), archive));
+        self.mounts.push(format!("--mod {mod_id}"));
+        for (k, owner) in &self.sources {
+            self.keys_meta.insert(k.clone(), json!({ "owner": owner, "pack": file_name }));
+        }
+        self.entries.clear();
+        self.sources.clear();
+        self.cur_size = 0;
+        Ok(())
+    }
+
+    fn push(&mut self, key: String, owner: String, layers: BTreeMap<String, Vec<u8>>) -> Result<()> {
+        let add_bytes: usize = layers.values().map(Vec::len).sum();
+        if !self.entries.is_empty() && (self.entries.len() + layers.len() + 1 > MAX_PACK_MEMBERS || self.cur_size + add_bytes > SUBSET_PART_BYTES) {
+            self.flush()?;
+        }
+        self.sources.insert(key, owner);
+        self.entries.extend(layers);
+        self.cur_size += add_bytes;
+        Ok(())
+    }
+}
+
+fn parse_subset_request(root: &Dir, payload: &Value) -> Result<SubsetRequest> {
     let Value::Object(obj) = payload else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -556,163 +614,143 @@ fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
     if recipe.version != 1 || !is_valid_edition(&recipe.edition) || profile_quality(&recipe.profile).is_none() {
         return Err(StatusCode::BAD_REQUEST);
     }
-
-    let (identifier, wanted): (String, BTreeSet<String>) = if let Some(id) = obj.get("id").and_then(Value::as_str) {
+    let (identifier, wanted) = if let Some(id) = obj.get("id").and_then(Value::as_str) {
         (id.to_owned(), resolve_binding_keys(root, id)?)
     } else if let Some(arr) = obj.get("keys").and_then(Value::as_array) {
-        if arr.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let mut keys = BTreeSet::new();
-        for item in arr {
-            let k = item.as_str().ok_or(StatusCode::BAD_REQUEST)?;
-            if !is_valid_key(k) || !keys.insert(k.to_owned()) {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-        }
+        let keys = parse_subset_keys(arr)?;
         let joined = keys.iter().cloned().collect::<Vec<_>>().join("\n");
         let digest = sha256_hex(joined.as_bytes());
         (format!("draws:{}", &digest[..16]), keys)
     } else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    Ok(SubsetRequest { recipe, identifier, wanted })
+}
 
-    let base = recipe.edition.as_str();
-    let base_rows = load_catalog(root, base)?;
-    let parts = select_parts(&recipe, &base_rows)?;
+fn parse_subset_keys(arr: &[Value]) -> Result<BTreeSet<String>> {
+    if arr.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut keys = BTreeSet::new();
+    for item in arr {
+        let k = item.as_str().ok_or(StatusCode::BAD_REQUEST)?;
+        if !is_valid_key(k) || !keys.insert(k.to_owned()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(keys)
+}
 
-    let mut owners: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+fn collect_subset_owners(req: &SubsetRequest, base_rows: &BTreeMap<String, CatalogPackRow>) -> Result<(SubsetOwners, Value)> {
+    let base = req.recipe.edition.as_str();
+    let parts = select_parts(&req.recipe, base_rows)?;
+    let mut owners: SubsetOwners = BTreeMap::new();
     let mut selected: BTreeMap<String, String> = BTreeMap::new();
     for part in &parts {
         let part_head = part.split_once('-').map_or(part.as_str(), |(h, _)| h);
-        let style = recipe.mix.get(part).or_else(|| recipe.mix.get(part_head)).map_or(base, String::as_str);
+        let style = req.recipe.mix.get(part).or_else(|| req.recipe.mix.get(part_head)).map_or(base, String::as_str);
         for key in &base_rows[part].textures {
-            if wanted.contains(key) {
-                let ed = recipe.textures.get(key).map_or(style, String::as_str);
+            if req.wanted.contains(key) {
+                let ed = req.recipe.textures.get(key).map_or(style, String::as_str);
                 owners.entry(ed.to_owned()).or_default().entry(part.clone()).or_default().push(key.clone());
                 selected.insert(key.clone(), ed.to_owned());
             }
         }
     }
-    if selected.len() != wanted.len() {
+    if selected.len() != req.wanted.len() {
         return Err(StatusCode::BAD_REQUEST);
     }
-
     let groups_used: BTreeSet<String> = owners.values().flat_map(|m| m.keys().cloned()).collect();
     let tex_overrides: BTreeMap<String, String> = selected.iter().filter(|(_, e)| e.as_str() != base).map(|(k, e)| (k.clone(), e.clone())).collect();
     let portable = json!({
         "version": 1,
         "edition": base,
-        "profile": recipe.profile,
+        "profile": req.recipe.profile,
         "groups": groups_used.into_iter().collect::<Vec<_>>(),
         "textures": tex_overrides,
     });
+    Ok((owners, portable))
+}
 
-    // Extract draw layers from verified source archives.
-    let mut draws: Vec<(String, String, BTreeMap<String, Vec<u8>>)> = Vec::new();
-    for (edition, ed_parts) in &owners {
-        let table = if edition == base { base_rows.clone() } else { load_catalog(root, edition)? };
-        for (part, mut keys) in ed_parts.clone() {
-            let row = table.get(&part).ok_or(StatusCode::BAD_REQUEST)?;
+fn read_draw_layers(archive: &mut ZipArchive<Cursor<&Vec<u8>>>, key: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut layers = BTreeMap::new();
+    let render_name = format!("media/render/{key}.png");
+    let mut render_bytes = Vec::new();
+    archive.by_name(&render_name).map_err(|_| StatusCode::BAD_REQUEST)?.read_to_end(&mut render_bytes).map_err(status)?;
+    layers.insert(render_name, render_bytes);
+    for layer in ["coverage", "brightmaps"] {
+        let lname = format!("media/{layer}/{key}.png");
+        if let Ok(mut entry) = archive.by_name(&lname) {
+            let mut lbytes = Vec::new();
+            entry.read_to_end(&mut lbytes).map_err(status)?;
+            layers.insert(lname, lbytes);
+        }
+    }
+    Ok(layers)
+}
+
+fn extract_subset_draws(root: &Dir, base: &str, base_rows: &BTreeMap<String, CatalogPackRow>, owners: &SubsetOwners) -> Result<Vec<DrawLayers>> {
+    let mut draws = Vec::new();
+    for (edition, ed_parts) in owners {
+        let owned_table;
+        let table = if edition == base {
+            base_rows
+        } else {
+            owned_table = load_catalog(root, edition)?;
+            &owned_table
+        };
+        for (part, keys) in ed_parts {
+            let row = table.get(part).ok_or(StatusCode::BAD_REQUEST)?;
             let raw_pack = read_verified_pack(root, edition, row)?;
             let mut archive = ZipArchive::new(Cursor::new(&raw_pack)).map_err(|_| StatusCode::BAD_REQUEST)?;
-            keys.sort();
-            for key in keys {
-                let mut layers = BTreeMap::new();
-                let render_name = format!("media/render/{key}.png");
-                let mut render_bytes = Vec::new();
-                archive.by_name(&render_name).map_err(|_| StatusCode::BAD_REQUEST)?.read_to_end(&mut render_bytes).map_err(status)?;
-                layers.insert(render_name, render_bytes);
-                for layer in ["coverage", "brightmaps"] {
-                    let lname = format!("media/{layer}/{key}.png");
-                    if let Ok(mut entry) = archive.by_name(&lname) {
-                        let mut lbytes = Vec::new();
-                        entry.read_to_end(&mut lbytes).map_err(status)?;
-                        layers.insert(lname, lbytes);
-                    }
-                }
+            let mut sorted_keys = keys.clone();
+            sorted_keys.sort();
+            for key in sorted_keys {
+                let layers = read_draw_layers(&mut archive, &key)?;
                 draws.push((key, row.file.clone(), layers));
             }
         }
     }
+    Ok(draws)
+}
 
-    let stem: String = identifier.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(40).collect();
-    let portable_str = format!("{}\n", serde_json::to_string_pretty(&portable).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
-    let stamp = sha256_hex(format!("{identifier}{portable_str}").as_bytes())[..12].to_owned();
-
-    let mut staged_packs: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut keys_meta = Map::new();
-    let mut mounts = Vec::new();
-    let mut cur_entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut cur_sources: BTreeMap<String, String> = BTreeMap::new();
-    let mut cur_size = 0usize;
-    let mut part_num = 0usize;
-
-    let flush = |part_num: &mut usize,
-                 entries: &mut BTreeMap<String, Vec<u8>>,
-                 sources: &mut BTreeMap<String, String>,
-                 staged: &mut Vec<(String, Vec<u8>)>,
-                 keys_meta: &mut Map<String, Value>,
-                 mounts: &mut Vec<String>|
-     -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        *part_num += 1;
-        let mod_id = format!("subset-{stem}-{stamp}-{:03}", *part_num);
-        let file_name = format!("{mod_id}.zip");
-        let manifest = format!("api_version = 1\nid = \"{mod_id}\"\nname = \"Studio {stem} {}\"\ntextures = true\n", *part_num);
-        entries.insert("mod.toml".to_owned(), manifest.into_bytes());
-        let archive = write_zip_bytes(entries)?;
-        staged.push((format!("mods/{file_name}"), archive));
-        mounts.push(format!("--mod {mod_id}"));
-        for (k, owner) in sources.iter() {
-            keys_meta.insert(k.clone(), json!({ "owner": owner, "pack": file_name }));
-        }
-        entries.clear();
-        sources.clear();
-        Ok(())
-    };
-
-    for (key, owner, layers) in draws {
-        let add_bytes: usize = layers.values().map(Vec::len).sum();
-        if !cur_entries.is_empty() && (cur_entries.len() + layers.len() + 1 > MAX_PACK_MEMBERS || cur_size + add_bytes > SUBSET_PART_BYTES) {
-            flush(&mut part_num, &mut cur_entries, &mut cur_sources, &mut staged_packs, &mut keys_meta, &mut mounts)?;
-            cur_size = 0;
-        }
-        cur_sources.insert(key, owner);
-        for (k, v) in layers {
-            cur_entries.insert(k, v);
-        }
-        cur_size += add_bytes;
-    }
-    flush(&mut part_num, &mut cur_entries, &mut cur_sources, &mut staged_packs, &mut keys_meta, &mut mounts)?;
-
-    let selection_str = format!("{}\n", serde_json::to_string_pretty(&json!({ "version": 1, "id": identifier, "keys": keys_meta })).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+fn write_subset_bundle(identifier: &str, portable_str: &str, packer: &SubsetPacker) -> Result<Vec<u8>> {
+    let selection_str = format!("{}\n", serde_json::to_string_pretty(&json!({ "version": 1, "id": identifier, "keys": packer.keys_meta })).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
     let readme = format!(
         "Breath of Fire III Enhanced\nSelection {identifier}\n{} draw keys across {} texture packs\n\nbof3-enhanced --mods-dir mods --internal-res 4 --set video.texture_scale=4x --set video.texture_policy=all {} \"game.cue\"\n",
-        keys_meta.len(),
-        mounts.len(),
-        mounts.join(" ")
+        packer.keys_meta.len(),
+        packer.mounts.len(),
+        packer.mounts.join(" ")
     );
-
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        for (name, archive) in &staged_packs {
+        for (name, archive) in &packer.staged_packs {
             zip.start_file(name, opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             zip.write_all(archive).map_err(status)?;
         }
-        zip.start_file("selection.json", opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        zip.write_all(selection_str.as_bytes()).map_err(status)?;
-        zip.start_file("recipe.json", opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        zip.write_all(portable_str.as_bytes()).map_err(status)?;
-        zip.start_file("README.txt", opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        zip.write_all(readme.as_bytes()).map_err(status)?;
+        for (name, body) in [("selection.json", selection_str.as_bytes()), ("recipe.json", portable_str.as_bytes()), ("README.txt", readme.as_bytes())] {
+            zip.start_file(name, opts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            zip.write_all(body).map_err(status)?;
+        }
         zip.finish().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     Ok(cursor.into_inner())
+}
+
+fn build_subset_zip(root: &Dir, payload: &Value) -> Result<Vec<u8>> {
+    let req = parse_subset_request(root, payload)?;
+    let base_rows = load_catalog(root, &req.recipe.edition)?;
+    let (owners, portable) = collect_subset_owners(&req, &base_rows)?;
+    let draws = extract_subset_draws(root, &req.recipe.edition, &base_rows, &owners)?;
+    let portable_str = format!("{}\n", serde_json::to_string_pretty(&portable).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+    let mut packer = SubsetPacker::new(&req.identifier, &portable_str);
+    for (key, owner, layers) in draws {
+        packer.push(key, owner, layers)?;
+    }
+    packer.flush()?;
+    write_subset_bundle(&req.identifier, &portable_str, &packer)
 }
 
 #[derive(Deserialize)]
@@ -788,19 +826,25 @@ fn zip_download(filename: &str, bytes: Vec<u8>) -> Response {
     resp
 }
 
-async fn post_mix(State(state): State<ModpacksApp>, body: Bytes) -> Result<Response> {
-    let _permit = state.cook_slots.try_acquire().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let recipe_json: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let recipe: MixRecipe = serde_json::from_value(recipe_json.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let st = Arc::clone(&state);
-    let zip_bytes = blocking(move || build_mix_zip(&st.root, &recipe, &recipe_json)).await?;
-    Ok(zip_download("bof3-mix.zip", zip_bytes))
-}
-
-async fn post_mix_subset(State(state): State<ModpacksApp>, body: Bytes) -> Result<Response> {
+async fn run_mix_job<F>(state: ModpacksApp, body: Bytes, filename: &'static str, build: F) -> Result<Response>
+where
+    F: FnOnce(&Dir, Value) -> Result<Vec<u8>> + Send + 'static,
+{
     let _permit = state.cook_slots.try_acquire().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let payload: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let st = Arc::clone(&state);
-    let zip_bytes = blocking(move || build_subset_zip(&st.root, &payload)).await?;
-    Ok(zip_download("bof3-subset.zip", zip_bytes))
+    let zip_bytes = blocking(move || build(&st.root, payload)).await?;
+    Ok(zip_download(filename, zip_bytes))
+}
+
+async fn post_mix(State(state): State<ModpacksApp>, body: Bytes) -> Result<Response> {
+    run_mix_job(state, body, "bof3-mix.zip", |root, recipe_json| {
+        let recipe: MixRecipe = serde_json::from_value(recipe_json.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        build_mix_zip(root, &recipe, &recipe_json)
+    })
+    .await
+}
+
+async fn post_mix_subset(State(state): State<ModpacksApp>, body: Bytes) -> Result<Response> {
+    run_mix_job(state, body, "bof3-subset.zip", |root, payload| build_subset_zip(root, &payload)).await
 }

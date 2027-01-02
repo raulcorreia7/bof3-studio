@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 
@@ -40,6 +41,37 @@ async fn range(app: &Router, value: &str) -> Response {
     send(app, Request::get(DISC).header(header::RANGE, value).body(Body::empty()).unwrap()).await
 }
 
+async fn assert_disc_preconditions(app: &Router, tag: &axum::http::HeaderValue) {
+    for uri in [DISC, DISC_BIN] {
+        let head = send(app, Request::head(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "262148");
+        assert_eq!(head.headers()[header::ETAG], tag);
+        assert!(!head.headers()[header::ETAG].to_str().unwrap().starts_with("W/"));
+
+        let matched = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, tag).body(Body::empty()).unwrap();
+        let response = send(app, matched).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 262143-262146/262148");
+        assert_eq!(response.headers()[header::ETAG], tag);
+        assert_eq!(bytes(response).await, "bcde");
+
+        for bad in ["\"stale\"", "W/\"stale\"", "bogus"] {
+            let mismatch = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, bad).body(Body::empty()).unwrap();
+            assert_eq!(send(app, mismatch).await.status(), StatusCode::PRECONDITION_FAILED);
+
+            let stale_range = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_RANGE, bad).body(Body::empty()).unwrap();
+            assert_eq!(send(app, stale_range).await.status(), StatusCode::PRECONDITION_FAILED);
+        }
+
+        let matched_range = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_RANGE, tag).body(Body::empty()).unwrap();
+        let response = send(app, matched_range).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(bytes(response).await, "bcde");
+    }
+}
+
 #[tokio::test]
 async fn disc_transfers_only_the_requested_span_and_revalidates() {
     let root = tempdir().unwrap();
@@ -74,34 +106,7 @@ async fn disc_transfers_only_the_requested_span_and_revalidates() {
     assert_eq!(response.headers()[header::ETAG], tag);
     assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
 
-    for uri in [DISC, DISC_BIN] {
-        let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
-        assert_eq!(head.status(), StatusCode::OK);
-        assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
-        assert_eq!(head.headers()[header::CONTENT_LENGTH], "262148");
-        assert_eq!(head.headers()[header::ETAG], tag);
-        assert!(!head.headers()[header::ETAG].to_str().unwrap().starts_with("W/"));
-
-        let matched = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, &tag).body(Body::empty()).unwrap();
-        let response = send(&app, matched).await;
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 262143-262146/262148");
-        assert_eq!(response.headers()[header::ETAG], tag);
-        assert_eq!(bytes(response).await, "bcde");
-
-        for bad in ["\"stale\"", "W/\"stale\"", "bogus"] {
-            let mismatch = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_MATCH, bad).body(Body::empty()).unwrap();
-            assert_eq!(send(&app, mismatch).await.status(), StatusCode::PRECONDITION_FAILED);
-
-            let stale_range = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_RANGE, bad).body(Body::empty()).unwrap();
-            assert_eq!(send(&app, stale_range).await.status(), StatusCode::PRECONDITION_FAILED);
-        }
-
-        let matched_range = Request::get(uri).header(header::RANGE, "bytes=262143-262146").header(header::IF_RANGE, &tag).body(Body::empty()).unwrap();
-        let response = send(&app, matched_range).await;
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(bytes(response).await, "bcde");
-    }
+    assert_disc_preconditions(&app, &tag).await;
 
     assert_eq!(get(&app, DISC).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(get(&app, DISC_BIN).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
@@ -238,6 +243,47 @@ async fn serves_individual_mod_entries_and_rejects_escaping_paths_and_links() {
     assert_eq!(get(&app, "/api/v1/vfs/file/unlisted").await.status(), StatusCode::NOT_FOUND);
 }
 
+async fn assert_vfs_emi_and_files(app: &Router, prefix: &str, emi_entry: &[u8]) {
+    let full = get(app, &format!("{prefix}/emi/bin/test.emi/1")).await;
+    assert_eq!(full.status(), StatusCode::OK);
+    assert_eq!(full.headers()[header::CONTENT_LENGTH], "2048");
+    assert_eq!(bytes(full).await, emi_entry);
+
+    let slice = send(app, Request::get(format!("{prefix}/emi/bin/test.emi/1")).header(header::RANGE, "bytes=10-19").body(Body::empty()).unwrap()).await;
+    assert_eq!(slice.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(slice.headers()[header::CONTENT_RANGE], "bytes 10-19/2048");
+    assert_eq!(bytes(slice).await, &emi_entry[10..20]);
+
+    assert_eq!(bytes(get(app, &format!("{prefix}/art/a%20b")).await).await, "hello!");
+    assert_eq!(bytes(get(app, &format!("{prefix}/top.bin")).await).await, "topdata");
+    let top_slice = send(app, Request::get(format!("{prefix}/top.bin")).header(header::RANGE, "bytes=3-6").body(Body::empty()).unwrap()).await;
+    assert_eq!(top_slice.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes(top_slice).await, "data");
+}
+
+async fn assert_vfs_archives_and_guards(app: &Router, prefix: &str) {
+    assert_eq!(bytes(get(app, &format!("{prefix}/pack.pk4/ui/icon")).await).await, "pk4icon");
+    let zip_slice = send(app, Request::get(format!("{prefix}/pack.pk4/stored")).header(header::RANGE, "bytes=1-3").body(Body::empty()).unwrap()).await;
+    assert_eq!(zip_slice.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes(zip_slice).await, "tor");
+
+    assert_eq!(get(app, &format!("{prefix}/pack.pk4")).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(app, &format!("{prefix}/%2e%2e/secret")).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(get(app, &format!("{prefix}/pack.pk4/%2e%2e/secret")).await.status(), StatusCode::BAD_REQUEST);
+    #[cfg(unix)]
+    {
+        assert_eq!(get(app, &format!("{prefix}/escape")).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(app, &format!("{prefix}/emi/escape")).await.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+async fn assert_vfs_prefixes(app: &Router, emi_entry: &[u8]) {
+    for prefix in ["/api/v1/vfs", "/api/v1/vfs/file"] {
+        assert_vfs_emi_and_files(app, prefix, emi_entry).await;
+        assert_vfs_archives_and_guards(app, prefix).await;
+    }
+}
+
 #[tokio::test]
 async fn vfs_dir_serves_flat_directories_files_and_archives_on_both_routes() {
     let root = tempdir().unwrap();
@@ -296,37 +342,41 @@ async fn vfs_dir_serves_flat_directories_files_and_archives_on_both_routes() {
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 1-3/7");
     assert_eq!(bytes(response).await, "opd");
 
-    for prefix in ["/api/v1/vfs", "/api/v1/vfs/file"] {
-        let full = get(&app, &format!("{prefix}/emi/bin/test.emi/1")).await;
-        assert_eq!(full.status(), StatusCode::OK);
-        assert_eq!(full.headers()[header::CONTENT_LENGTH], "2048");
-        assert_eq!(bytes(full).await, emi_entry);
+    assert_vfs_prefixes(&app, &emi_entry).await;
+}
 
-        let slice = send(&app, Request::get(format!("{prefix}/emi/bin/test.emi/1")).header(header::RANGE, "bytes=10-19").body(Body::empty()).unwrap()).await;
-        assert_eq!(slice.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(slice.headers()[header::CONTENT_RANGE], "bytes 10-19/2048");
-        assert_eq!(bytes(slice).await, &emi_entry[10..20]);
+async fn assert_mp4_range_and_no_reencode(app: &Router) {
+    let uri = "/bof3-previews/clip.mp4";
+    let head = send(app, Request::head(uri).body(Body::empty()).unwrap()).await;
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
+    assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(head.headers()[header::CACHE_CONTROL], "public, no-cache");
+    let tag = head.headers()[header::ETAG].clone();
+    assert!(bytes(head).await.is_empty());
+    let partial = Request::get(uri).header(header::RANGE, "bytes=3-5").header(header::IF_RANGE, tag).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap();
+    let response = send(app, partial).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 3-5/10");
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(bytes(response).await, "345");
+    let whole = send(app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
+    assert!(!whole.headers().contains_key(header::CONTENT_ENCODING));
+}
 
-        assert_eq!(bytes(get(&app, &format!("{prefix}/art/a%20b")).await).await, "hello!");
-        assert_eq!(bytes(get(&app, &format!("{prefix}/top.bin")).await).await, "topdata");
-        let top_slice = send(&app, Request::get(format!("{prefix}/top.bin")).header(header::RANGE, "bytes=3-6").body(Body::empty()).unwrap()).await;
-        assert_eq!(top_slice.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(bytes(top_slice).await, "data");
-
-        assert_eq!(bytes(get(&app, &format!("{prefix}/pack.pk4/ui/icon")).await).await, "pk4icon");
-        let zip_slice = send(&app, Request::get(format!("{prefix}/pack.pk4/stored")).header(header::RANGE, "bytes=1-3").body(Body::empty()).unwrap()).await;
-        assert_eq!(zip_slice.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(bytes(zip_slice).await, "tor");
-
-        assert_eq!(get(&app, &format!("{prefix}/pack.pk4")).await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(get(&app, &format!("{prefix}/%2e%2e/secret")).await.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(get(&app, &format!("{prefix}/pack.pk4/%2e%2e/secret")).await.status(), StatusCode::BAD_REQUEST);
-        #[cfg(unix)]
-        {
-            assert_eq!(get(&app, &format!("{prefix}/escape")).await.status(), StatusCode::FORBIDDEN);
-            assert_eq!(get(&app, &format!("{prefix}/emi/escape")).await.status(), StatusCode::FORBIDDEN);
-        }
+async fn assert_preview_and_wasm_caching(app: &Router) {
+    let shader = "/engines/latest/present.frag.wgsl";
+    assert_eq!(get(app, shader).await.headers()[header::CONTENT_TYPE], "text/wgsl; charset=utf-8");
+    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", shader, "/bof3-previews/assets/app-abc123.js", "/engines/bof3-enhanced/assets/app-abc123.js"] {
+        let response = send(app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(response.headers()[header::VARY], "accept-encoding");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], if uri.contains("/assets/") { "public, max-age=31536000, immutable" } else { "public, no-cache" });
+        let tag = &response.headers()[header::ETAG];
+        let cached = Request::get(uri).header(header::IF_NONE_MATCH, tag).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
+        assert_eq!(send(app, cached).await.status(), StatusCode::NOT_MODIFIED);
+        assert_ne!(get(app, uri).await.headers()[header::ETAG], tag);
     }
+    assert_mp4_range_and_no_reencode(app).await;
 }
 
 #[tokio::test]
@@ -363,33 +413,7 @@ async fn preview_and_wasm_share_an_origin_without_a_disc() {
     let wasm = get(&app, "/engines/engine.wasm").await;
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, "wasm");
-    let shader = "/engines/latest/present.frag.wgsl";
-    assert_eq!(get(&app, shader).await.headers()[header::CONTENT_TYPE], "text/wgsl; charset=utf-8");
-    for uri in ["/", "/bof3-previews/", "/engines/engine.wasm", shader, "/bof3-previews/assets/app-abc123.js", "/engines/bof3-enhanced/assets/app-abc123.js"] {
-        let response = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
-        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
-        assert_eq!(response.headers()[header::VARY], "accept-encoding");
-        assert_eq!(response.headers()[header::CACHE_CONTROL], if uri.contains("/assets/") { "public, max-age=31536000, immutable" } else { "public, no-cache" });
-        let tag = &response.headers()[header::ETAG];
-        let cached = Request::get(uri).header(header::IF_NONE_MATCH, tag).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
-        assert_eq!(send(&app, cached).await.status(), StatusCode::NOT_MODIFIED);
-        assert_ne!(get(&app, uri).await.headers()[header::ETAG], tag);
-    }
-    let uri = "/bof3-previews/clip.mp4";
-    let head = send(&app, Request::head(uri).body(Body::empty()).unwrap()).await;
-    assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
-    assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
-    assert_eq!(head.headers()[header::CACHE_CONTROL], "public, no-cache");
-    let tag = head.headers()[header::ETAG].clone();
-    assert!(bytes(head).await.is_empty());
-    let partial = Request::get(uri).header(header::RANGE, "bytes=3-5").header(header::IF_RANGE, tag).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap();
-    let response = send(&app, partial).await;
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 3-5/10");
-    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
-    assert_eq!(bytes(response).await, "345");
-    let whole = send(&app, Request::get(uri).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap()).await;
-    assert!(!whole.headers().contains_key(header::CONTENT_ENCODING));
+    assert_preview_and_wasm_caching(&app).await;
 }
 
 #[tokio::test]
@@ -490,6 +514,49 @@ async fn plain_http_lan_omits_coop_and_coep_while_loopback_and_https_keep_them()
     }
 }
 
+async fn assert_latest_engine_responses(app: &Router) {
+    let latest_redirect = send(app, Request::get("/engines/latest?embed=studio").body(Body::empty()).unwrap()).await;
+    assert_eq!(latest_redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(latest_redirect.headers()[header::LOCATION], "/engines/latest/?embed=studio");
+
+    let latest_index = send(app, Request::get("/engines/latest/?embed=studio").body(Body::empty()).unwrap()).await;
+    assert_eq!(latest_index.status(), StatusCode::OK);
+    assert_eq!(latest_index.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(latest_index.headers()["cross-origin-embedder-policy"], "require-corp");
+    assert_eq!(bytes(latest_index).await, "<!doctype html><title>BOF3</title>");
+
+    let latest_wasm = send(app, Request::get("/engines/latest/bof3-enhanced.wasm").body(Body::empty()).unwrap()).await;
+    assert_eq!(latest_wasm.status(), StatusCode::OK);
+    assert_eq!(latest_wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(bytes(latest_wasm).await, b"\0asm\x01\0\0\0".as_slice());
+}
+
+async fn assert_latest_engine_alias(app: &Router, engine_root: &std::path::Path) {
+    let health_v1 = send(app, Request::get("/api/v1/health").body(Body::empty()).unwrap()).await;
+    assert_eq!(health_v1.status(), StatusCode::OK);
+    let health_json: serde_json::Value = serde_json::from_slice(&bytes(health_v1).await).unwrap();
+    assert_eq!(health_json["default_engine"], "bof3-enhanced");
+    assert_eq!(health_json["engine_url"], "/engines/latest/");
+
+    let engines_res = send(app, Request::get("/api/v1/engines").body(Body::empty()).unwrap()).await;
+    assert_eq!(engines_res.status(), StatusCode::OK);
+    let engines_json: serde_json::Value = serde_json::from_slice(&bytes(engines_res).await).unwrap();
+    assert_eq!(engines_json["engines"], json!(["bof3-enhanced"]));
+    assert_eq!(engines_json["default"], "bof3-enhanced");
+    assert_eq!(engines_json["latest"], "/engines/latest/");
+    assert_eq!(engines_json["entries"][0]["latest"], true);
+
+    assert_latest_engine_responses(app).await;
+
+    let alt_dir = engine_root.join("openbof3");
+    fs::create_dir(&alt_dir).unwrap();
+    fs::write(alt_dir.join("index.html"), "<!doctype html><title>OpenBOF3</title>").unwrap();
+    let custom_app = router(Config { engine_dir: Some(engine_root.to_owned()), default_engine: Some("openbof3".to_owned()), ..Config::default() }).unwrap();
+    let custom_latest = send(&custom_app, Request::get("/engines/latest/").body(Body::empty()).unwrap()).await;
+    assert_eq!(custom_latest.status(), StatusCode::OK);
+    assert_eq!(bytes(custom_latest).await, "<!doctype html><title>OpenBOF3</title>");
+}
+
 #[tokio::test]
 async fn engine_directory_redirects_and_serves_index_and_health_alias() {
     let root = tempdir().unwrap();
@@ -523,42 +590,7 @@ async fn engine_directory_redirects_and_serves_index_and_health_alias() {
     assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
     assert_eq!(bytes(wasm).await, b"\0asm\x01\0\0\0".as_slice());
 
-    let health_v1 = send(&app, Request::get("/api/v1/health").body(Body::empty()).unwrap()).await;
-    assert_eq!(health_v1.status(), StatusCode::OK);
-    let health_json: serde_json::Value = serde_json::from_slice(&bytes(health_v1).await).unwrap();
-    assert_eq!(health_json["default_engine"], "bof3-enhanced");
-    assert_eq!(health_json["engine_url"], "/engines/latest/");
-
-    let engines_res = send(&app, Request::get("/api/v1/engines").body(Body::empty()).unwrap()).await;
-    assert_eq!(engines_res.status(), StatusCode::OK);
-    let engines_json: serde_json::Value = serde_json::from_slice(&bytes(engines_res).await).unwrap();
-    assert_eq!(engines_json["engines"], json!(["bof3-enhanced"]));
-    assert_eq!(engines_json["default"], "bof3-enhanced");
-    assert_eq!(engines_json["latest"], "/engines/latest/");
-    assert_eq!(engines_json["entries"][0]["latest"], true);
-
-    let latest_redirect = send(&app, Request::get("/engines/latest?embed=studio").body(Body::empty()).unwrap()).await;
-    assert_eq!(latest_redirect.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(latest_redirect.headers()[header::LOCATION], "/engines/latest/?embed=studio");
-
-    let latest_index = send(&app, Request::get("/engines/latest/?embed=studio").body(Body::empty()).unwrap()).await;
-    assert_eq!(latest_index.status(), StatusCode::OK);
-    assert_eq!(latest_index.headers()["cross-origin-opener-policy"], "same-origin");
-    assert_eq!(latest_index.headers()["cross-origin-embedder-policy"], "require-corp");
-    assert_eq!(bytes(latest_index).await, "<!doctype html><title>BOF3</title>");
-
-    let latest_wasm = send(&app, Request::get("/engines/latest/bof3-enhanced.wasm").body(Body::empty()).unwrap()).await;
-    assert_eq!(latest_wasm.status(), StatusCode::OK);
-    assert_eq!(latest_wasm.headers()[header::CONTENT_TYPE], "application/wasm");
-    assert_eq!(bytes(latest_wasm).await, b"\0asm\x01\0\0\0".as_slice());
-
-    let alt_dir = root.path().join("openbof3");
-    fs::create_dir(&alt_dir).unwrap();
-    fs::write(alt_dir.join("index.html"), "<!doctype html><title>OpenBOF3</title>").unwrap();
-    let custom_app = router(Config { engine_dir: Some(root.path().to_owned()), default_engine: Some("openbof3".to_owned()), ..Config::default() }).unwrap();
-    let custom_latest = send(&custom_app, Request::get("/engines/latest/").body(Body::empty()).unwrap()).await;
-    assert_eq!(custom_latest.status(), StatusCode::OK);
-    assert_eq!(bytes(custom_latest).await, "<!doctype html><title>OpenBOF3</title>");
+    assert_latest_engine_alias(&app, root.path()).await;
 }
 
 #[tokio::test]
@@ -1678,6 +1710,13 @@ async fn dual_routers_isolate_public_previews_from_studio_and_private_routes() {
     assert!(!fallback_html.contains("studio.lab.example"));
 }
 
+async fn post_json_zip(app: &Router, uri: &str, body: &Value) -> zip::ZipArchive<std::io::Cursor<Vec<u8>>> {
+    let resp = app.clone().oneshot(Request::builder().method("POST").uri(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = bytes(resp).await;
+    zip::ZipArchive::new(std::io::Cursor::new(raw.to_vec())).unwrap()
+}
+
 async fn assert_legacy_pk4_mix_emits_zip(app: &Router) {
     let legacy_recipe = json!({
         "version": 1,
@@ -1686,14 +1725,7 @@ async fn assert_legacy_pk4_mix_emits_zip(app: &Router) {
         "groups": ["areas"],
         "addons": ["faithful-items"]
     });
-    let resp = app
-        .clone()
-        .oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix").header("content-type", "application/json").body(Body::from(legacy_recipe.to_string())).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let raw = bytes(resp).await;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw.as_ref())).unwrap();
+    let mut zip = post_json_zip(app, "/api/v1/modpacks/mix", &legacy_recipe).await;
     assert!(zip.file_names().all(|name| !name.unwrap().ends_with(".pk4")), "legacy .pk4 mix output must emit canonical .zip");
     for entry in ["mods/hd-4x.zip", "mods/hd-areas-000.zip", "mods/faithful-items.zip"] {
         assert!(zip.by_name(entry).is_ok(), "missing {entry}");
@@ -1702,14 +1734,7 @@ async fn assert_legacy_pk4_mix_emits_zip(app: &Router) {
 
 async fn assert_subset_emits_zip(app: &Router, mix_recipe: &Value, k2: &str) {
     for payload in [json!({ "id": "area:area000", "recipe": mix_recipe }), json!({ "keys": [k2], "recipe": mix_recipe })] {
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().method("POST").uri("/api/v1/modpacks/mix/subset").header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let raw = bytes(resp).await;
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw.as_ref())).unwrap();
+        let mut zip = post_json_zip(app, "/api/v1/modpacks/mix/subset", &payload).await;
         for entry in ["selection.json", "recipe.json", "README.txt"] {
             assert!(zip.by_name(entry).is_ok(), "missing {entry}");
         }

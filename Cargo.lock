@@ -177,7 +177,7 @@ dependencies = [
 [[package]]
 name = "bof3-assets"
 version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
 dependencies = [
  "bof3-catalog",
  "bof3-emi",
@@ -192,30 +192,33 @@ dependencies = [
 [[package]]
 name = "bof3-catalog"
 version = "0.1.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
 dependencies = [
  "bof3-emi",
  "bof3-formats",
  "psx-cd",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
 name = "bof3-emi"
 version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
 dependencies = [
+ "crc32fast",
  "emi",
  "psx-cd",
  "psx-formats",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "bof3-formats"
 version = "0.2.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
 dependencies = [
  "bof3-emi",
  "psx-audio",
@@ -227,12 +230,15 @@ dependencies = [
 [[package]]
 name = "bof3-openbof-ffi"
 version = "0.1.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "bof3-studio-core"
 version = "0.1.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
 dependencies = [
  "axum",
  "bof3-assets",
@@ -249,6 +255,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
  "tokio",
  "toml",
  "ureq",
@@ -257,7 +264,7 @@ dependencies = [
 [[package]]
 name = "bof3-studio-schema"
 version = "0.1.0"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=8487d59d12493193122e976aab0786e7d13fe5c1#8487d59d12493193122e976aab0786e7d13fe5c1"
 dependencies = [
  "serde",
  "ts-rs",
@@ -281,6 +288,7 @@ dependencies = [
  "sha2",
  "symphonia",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-util",
  "toml",
@@ -292,13 +300,14 @@ dependencies = [
 
 [[package]]
 name = "bof3player"
-version = "0.1.6"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+version = "0.1.7"
+source = "git+https://github.com/raulcorreia7/bof3-player.git?rev=3f2b93ae58a66ced9b26aae6bc98da7b3861edef#3f2b93ae58a66ced9b26aae6bc98da7b3861edef"
 dependencies = [
  "emi",
  "psx-audio",
  "psx-formats",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -604,8 +613,8 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "emi"
-version = "0.1.6"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+version = "0.1.7"
+source = "git+https://github.com/raulcorreia7/bof3-player.git?rev=3f2b93ae58a66ced9b26aae6bc98da7b3861edef#3f2b93ae58a66ced9b26aae6bc98da7b3861edef"
 dependencies = [
  "psx-formats",
  "serde",
@@ -1331,8 +1340,8 @@ dependencies = [
 
 [[package]]
 name = "psx-audio"
-version = "0.1.6"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+version = "0.1.7"
+source = "git+https://github.com/raulcorreia7/bof3-player.git?rev=3f2b93ae58a66ced9b26aae6bc98da7b3861edef#3f2b93ae58a66ced9b26aae6bc98da7b3861edef"
 dependencies = [
  "flacenc",
  "psx-cd",
@@ -1341,8 +1350,8 @@ dependencies = [
 
 [[package]]
 name = "psx-cd"
-version = "0.1.6"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+version = "0.1.7"
+source = "git+https://github.com/raulcorreia7/bof3-player.git?rev=3f2b93ae58a66ced9b26aae6bc98da7b3861edef#3f2b93ae58a66ced9b26aae6bc98da7b3861edef"
 dependencies = [
  "md-5 0.11.0",
  "psx-formats",
@@ -1354,8 +1363,8 @@ dependencies = [
 
 [[package]]
 name = "psx-formats"
-version = "0.1.6"
-source = "git+https://github.com/raulcorreia7/bof3-tools.git?rev=d7bf9cb4ab971db6382c1f0b3627b938689c18f6#d7bf9cb4ab971db6382c1f0b3627b938689c18f6"
+version = "0.1.7"
+source = "git+https://github.com/raulcorreia7/bof3-player.git?rev=3f2b93ae58a66ced9b26aae6bc98da7b3861edef#3f2b93ae58a66ced9b26aae6bc98da7b3861edef"
 dependencies = [
  "png",
  "serde",
