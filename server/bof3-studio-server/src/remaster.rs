@@ -282,8 +282,8 @@ impl RemasterState {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|p| {
-                        let pk4 = p.get("pk4_path").and_then(Value::as_str)?;
-                        let path = Path::new(pk4);
+                        let archive_path = p.get("zip_path").or_else(|| p.get("pk4_path")).and_then(Value::as_str)?;
+                        let path = Path::new(archive_path);
                         Some(json!({
                             "name": path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                             "bytes": p.get("bytes").cloned().unwrap_or(Value::Null),

@@ -53,7 +53,7 @@ fn pack_installed(root: &Dir, pack: &ModCatalogPack) -> bool {
         if root.metadata(base).is_ok() {
             return true;
         }
-        for ext in [".pk4", ".zip"] {
+        for ext in [".zip", ".pk4"] {
             let file_name = format!("{base}{ext}");
             if root.metadata(&file_name).is_ok() {
                 return true;
