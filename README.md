@@ -14,7 +14,7 @@ BOF3 Studio uses one web application for comparison, field editing and scripts. 
 [Studio web interface](https://github.com/raulcorreia7/bof3-previews) and pass its `dist/`
 directory to `--previews-dir`. Existing comparison links stay at `/p/<slug>/`. The same
 application opens the field editor at `/studio/engine/` when a native game is connected.
-Follow [local native authoring](server/bof3-studio-server/README.md#local-native-authoring)
+Follow [local native authoring](docs/server.md#local-native-authoring)
 to connect an editor SDK, your game module and your disc. Static hosting and read-only
 deployments still support comparison without access to the editor.
 
@@ -35,7 +35,7 @@ authenticated HTTPS. Open `/` for the preview's `index.html`. Use `GET /api/v1/h
 disc and capture availability. `GET /api/v1/engines` lists top-level names under `engines` in
 the response. Fetch the files at `/engines/{path}`. All responses set COOP, COEP and CORP
 for same-origin isolation. Use localhost or a secure context for threaded WASM. See
-[server/bof3-studio-server/README.md](server/bof3-studio-server/README.md) for the full
+[docs/server.md](docs/server.md) for the full
 HTTP contract shared by Studio previews and native HTTP streaming clients.
 
 For each slice, place a `manifest.json` in its own directory, e.g. `slices/intro/manifest.json`.
@@ -108,7 +108,7 @@ cargo run --locked -p bof3-studio-server -- \
 
 ## Developers
 
-`bof3-studio-server` lives in `server/bof3-studio-server` and depends on headless
+`bof3-studio-server` lives at the repository root (`src/`, `tests/`, `Dockerfile`) and depends on headless
 `bof3-studio-core` pinned to an exact `bof3-tools` commit in `Cargo.toml`. The legacy standalone
 GPUI copy previously under `gui/bof3-studio` has been retired in favor of the unified Axum +
 Svelte 5 Studio stack (optional `--features gpui` remains available in `bof3-tools`).

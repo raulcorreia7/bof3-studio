@@ -1,24 +1,47 @@
 # Unified single-origin Rust Axum Studio server (`bof3-studio-server`) backed by `bof3-studio-core`.
-[workspace]
-resolver = "3"
-members = ["server/bof3-studio-server"]
-
-[workspace.package]
+[package]
+name = "bof3-studio-server"
+description = "Single-origin preview server for local Studio slices, disc ranges and mod packs"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "LicenseRef-MITNC-1.0"
 repository = "https://github.com/raulcorreia7/bof3-studio"
 publish = false
 
-[workspace.dependencies]
+[features]
+default = []
+editor-ffi = ["bof3-studio-core/editor-ffi"]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 bof3-studio-core = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "d7bf9cb4ab971db6382c1f0b3627b938689c18f6", version = "0.1.0", features = ["http"] }
 bof3-studio-schema = { git = "https://github.com/raulcorreia7/bof3-tools.git", rev = "d7bf9cb4ab971db6382c1f0b3627b938689c18f6", version = "0.1.0" }
+cap-std = "4.0.3"
+futures-util = "0.3"
+headers = "0.4"
+http-range-header = "1.1"
+mime_guess = "2"
+pico-args = "0.5"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "ogg", "vorbis", "flac", "pcm"] }
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde", "std"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-zstd"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-[workspace.lints.rust]
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
-[workspace.lints.clippy]
+[lints.clippy]
 all = { level = "warn", priority = -1 }
 
 [profile.release]

@@ -2,7 +2,7 @@ services:
   bof3-studio-server:
     build:
       context: .
-      dockerfile: server/bof3-studio-server/Dockerfile
+      dockerfile: Dockerfile
       args:
         CARGO_FEATURES: "${BOF3_CARGO_FEATURES:-}"
     restart: unless-stopped
@@ -30,9 +30,7 @@ services:
     develop:
       watch:
         - action: rebuild
-          path: server/bof3-studio-server/src
-        - action: rebuild
-          path: server/bof3-studio-server/Cargo.toml
+          path: src
         - action: rebuild
           path: Cargo.toml
         - action: rebuild

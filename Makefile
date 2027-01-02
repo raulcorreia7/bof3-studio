@@ -55,7 +55,7 @@ setup: need-cargo ## Fetch the locked dependencies and install cargo-deny when m
 	@command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
 
 doctor: ## List the host tools the targets need and which are missing.
-	@m=0; for t in cargo rustfmt cargo-clippy cargo-deny python3; do \
+	@m=0; for t in cargo rustfmt cargo-clippy cargo-deny; do \
 	  if command -v $$t >/dev/null 2>&1; then printf '  ok       %s\n' $$t; else printf '  MISSING  %s\n' $$t; m=1; fi; done; \
 	  [ $$m = 0 ] || { echo "make: install the missing tools (cargo-deny: make setup)" >&2; exit 1; }
 
@@ -74,15 +74,13 @@ format: need-cargo ## Format with cargo fmt; CHECK=1 only verifies.
 format-check: ## Check formatting with cargo fmt without writing files.
 	$(MAKE) format CHECK=1
 
-lint: need-deny ## Run clippy with warnings denied, cargo deny and the repository checks.
+lint: need-deny ## Run clippy with warnings denied and cargo deny.
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cargo deny --locked check
-	python3 tools/check-layers.py
 
-check-fast: ## Fast gate: format check, workspace check, and layer check.
+check-fast: ## Fast gate: format check and workspace check.
 	$(MAKE) format CHECK=1
 	$(MAKE) dev
-	python3 tools/check-layers.py
 
 check: ## The full gate: format check, lint and test.
 	$(MAKE) format CHECK=1

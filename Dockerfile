@@ -21,7 +21,7 @@ RUN apt-get update \
 WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
-COPY server/bof3-studio-server server/bof3-studio-server
+COPY src src
 
 # Optional cargo features (empty by default for the slim public-safe image; pass editor-ffi for native authoring).
 ARG CARGO_FEATURES=""

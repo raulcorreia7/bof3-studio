@@ -6,7 +6,8 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "server/bof3-studio-server/**"
+      - "src/**"
+      - "Dockerfile"
       - ".github/workflows/server-image.yml"
   repository_dispatch:
     types: [upstream-image-updated]
@@ -111,7 +112,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: server/bof3-studio-server/Dockerfile
+          file: Dockerfile
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
